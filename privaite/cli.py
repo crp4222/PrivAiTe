@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import ssl
 
 import click
 import uvicorn
@@ -40,8 +41,15 @@ def serve(config_path: str | None, host: str | None, port: int | None, reload: b
 
     run_host = host or config.server.host
     run_port = port or config.server.port
+    from privaite.gateway.network import check_listener, check_socket
 
-    click.echo(f"Starting PrivAiTe on {run_host}:{run_port}")
+    try:
+        check_listener(config.gateway.mode, config.server, run_host)
+        if config.server.uds:
+            check_socket(config.server.uds)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    click.echo(f"Starting PrivAiTe on {config.server.uds or f'{run_host}:{run_port}'}")
     click.echo(f"PII processing: {'enabled' if config.pii.enabled else 'disabled'}")
     click.echo(f"Providers: {len(config.providers)} configured")
     if reload:
@@ -55,6 +63,12 @@ def serve(config_path: str | None, host: str | None, port: int | None, reload: b
         log_level=config.server.log_level,
         factory=True,
         reload=reload,
+        uds=config.server.uds,
+        ssl_keyfile=config.server.tls_keyfile,
+        ssl_certfile=config.server.tls_certfile,
+        ssl_ca_certs=config.server.tls_client_ca,
+        ssl_cert_reqs=ssl.CERT_REQUIRED if config.server.tls_client_ca else ssl.CERT_NONE,
+        access_log=config.gateway.mode == "legacy",
         reload_dirs=["privaite", "config"] if reload else None,
     )
 

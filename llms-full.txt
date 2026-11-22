@@ -81,8 +81,8 @@ Then run `ANTHROPIC_BASE_URL=http://localhost:8400 claude`. Also set `pii.detect
 
 - **Measured, not promised.** Those numbers do not establish zero leaks on arbitrary agent traffic.
 - **It protects the egress, not the agent.** The CLI keeps the real values in its own context and local transcripts.
-- **The agent's own prompt is not scanned.** The `system` and `instructions` fields pass through as-is, and Claude Code puts your `CLAUDE.md` there.
-- **The gateway routes are open.** They accept a request that carries no `PRIVAITE_API_KEYS` value, and the server binds `0.0.0.0` by default with no rate limit: bind it to localhost or keep the port off untrusted networks.
+- **Agent prompts follow the gateway policy.** By default `system` and `instructions` pass through the block gate and retain their original text. The development branch can also pseudonymize them.
+- **Legacy gateway routes are open.** The development branch adds a loopback personal profile and a separately authenticated enterprise profile with quotas and credential-scoped caching. [Configuration and wire measurements](https://github.com/crp4222/PrivAiTe/blob/feat/agent-privacy-gateway/docs/gateway.md#access-profiles)
 
 ## What it does
 
@@ -100,6 +100,8 @@ Then run `ANTHROPIC_BASE_URL=http://localhost:8400 claude`. Also set `pii.detect
 | `light` | 44.7% | 64.1% | 60 ms | 56.8% |
 | LiteLLM Presidio guardrail\* | 65.5% | 73.6% | 60 ms | 100% |
 | LLM Guard (Anonymize) | 46.4% | 51.9% | 256 ms | n/a, library |
+
+The development-branch replay of the three corpora matched the published direct-identifier rates for `light`, `onnx` and `minilm`. [Replays and gateway timings](https://github.com/crp4222/PrivAiTe/blob/feat/agent-privacy-gateway/docs/gateway-evaluation.md)
 
 Macro average over the 3 corpora of [privaite-bench](https://github.com/crp4222/privaite-bench) that PrivAiTe's model never trained on, 627 English documents labeled by their authors: TAB (127 court judgments labeled by law students), PIILO (200 student essays labeled by humans) and Privy (300 synthetic API payloads). The benchmark's 5 other corpora are left out of this table because the model trained on their train splits; none of the other systems lists these 3 in its training data. **Direct identifiers** are names, emails, phone numbers, ID, card and account numbers, secrets and addresses; one counts only when every character of it is masked. **Precision** is the share of masked characters that belong to a labeled entity, on TAB and Privy (PIILO labels only part of its personal data). **Latency** is per document on an Apple M1 Pro, on CPU except `ultrafast`. **Left in tool-call arguments** is the share of the 37 direct identifiers in Privy's 40 JSON records that still reach the provider when the record is sent inside a tool-call argument, a small sample: LiteLLM's guardrail does not parse tool-call JSON, and LLM Guard is a library with no notion of a request. \*Its detection is Presidio's: the first three columns are Presidio 2.2.364 alone, in-process, without the guardrail's HTTP hop.
 
@@ -119,7 +121,7 @@ PrivAiTe does **local pseudonymization**, not anonymization: the real-to-placeho
 - **Re-identification.** The surrounding text can stay identifying ("the CEO of `<ORG_1>` who resigned in March"), and the provider can correlate requests within a session.
 - **A compromised local machine.** The mapping and the raw text live in local memory.
 - **A model inventing a value** instead of copying a placeholder: nothing can be restored then.
-- **The agent itself, in gateway mode.** The CLI keeps the real values locally, and its own prompt is relayed unscanned.
+- **The agent itself, in gateway mode.** The CLI keeps the real values locally, and the default gateway policy relays its own prompt after the block check.
 
 For GDPR or HIPAA, treat this as pseudonymization plus transfer minimization; you remain the data controller. The full version, including what the optional detection cache keeps in memory: [docs/threat-model.md](https://github.com/crp4222/PrivAiTe/blob/main/docs/threat-model.md).
 
@@ -942,10 +944,14 @@ never served again; it is removed from memory on the first cache write after
 its expiry, and the whole cache is cleared at engine shutdown, so only a
 process that goes completely idle holds its last (expired, unusable) entries
 longer, until that next write or shutdown. The full delta,
-including the multi-user dedup timing side channel, is spelled out in the
+including the credential and session boundaries, is spelled out in the
 [threat model](threat-model.md). Enable it if you use the
 [agent CLI gateway](gateway.md) or any client that resends conversation
 history; leave it off if the stricter memory posture matters more than latency.
+
+HTTP cache keys include the authenticated principal (or presented upstream credential in the native compatibility modes), the field policy and detector configuration. Under the default `scope: session`, secure profiles use `X-PrivAiTe-Session` or a native CLI session header (`x-claude-code-session-id`, `session_id`, or `x-codex-session-id`). A missing or ambiguous ID gets a fresh request partition. The legacy profile can reuse one partition per credential when this header is absent. With `scope: segments`, historical tool-output leaves can be reused across sessions of that principal. With `scope: tenant`, all identical leaves can. The process shares an LRU capacity budget, limited by both `max_entries` (4096) and `max_spans` (65536, counting allowed and rejected span metadata). A document exceeding the span budget still receives the full scan. The request-local ONNX window cache continues to run independently.
+
+The Torch-backed `bert_ner` and `mlmodel` detectors accept `batch_size` from 1 to 32. Batches group windows within one document. The default is 1. The pinned MiniLM ONNX export has a fixed batch dimension of one.
 
 ## Custom regex patterns
 
@@ -1629,9 +1635,10 @@ See [request-local window reuse](configuration.md#repeated-onnx-windows-within-o
   preserve the placeholder. The [English agent instructions](placeholder-instructions.txt)
   help a cooperative model copy placeholders, including in tool arguments; they
   cannot enforce its behavior or repair a missed detection.
-- **The agent itself, in [gateway mode](gateway.md).** The CLI keeps the real values in its own context and local transcripts; only the traffic to the provider is scrubbed. And the agent's own prompt (the Anthropic `system` field, the Responses `instructions` field) is relayed unscanned, so PII in your `CLAUDE.md` or injected project context reaches the provider.
+- **The agent itself, in [gateway mode](gateway.md).** The CLI keeps the real values in its own context and local transcripts; only the traffic to the provider is scrubbed. And the agent's own prompt (the Anthropic `system` field, the Responses `instructions` field) passes the block gate and is relayed intact by default. Select `sanitize` to pseudonymize it. Under the default policy, PII in your `CLAUDE.md` or injected project context reaches the provider.
 
-**If you enable the detection cache** (`pii.detection_cache`, off by default), one nuance is added to the promise above. The reversible mapping is still per-request and still dropped when the request ends. But the cache keeps PII-derived **metadata** in process memory for up to its TTL (default 30 minutes) after a request ends: salted BLAKE2b hashes of recently scanned text fragments, plus the positions, types, scores and detector sources of the PII spans found in them. An expired entry is never served again; it is removed from memory on the first cache write after its expiry, and the whole cache is cleared at shutdown, so only a process that goes completely idle keeps its last (expired, unusable) entries longer, until that next write or shutdown. No text, no PII values, no anonymized output, and nothing on disk. The honest delta: an attacker who can already read process memory (who today sees every in-flight request and its full mapping) additionally gains, for up to the TTL after traffic stops (longer only in the idle-process case above), (a) confirmation that a specific candidate text was recently processed, since the hash salt sits in the same memory, and (b) the positions and types of PII inside documents they obtained elsewhere. They gain no raw values and no ability to reverse placeholders. In multi-user deployments there is also a dedup timing side channel: the cache is shared across auth keys, and a cache hit is observably faster than a miss, so one user can in principle probe whether an exact text was recently sent by another. Leave the cache off if any of this matters for your deployment; enable it for [agent CLI sessions](gateway.md), where it removes the cost of re-scanning the entire resent conversation on every turn.
+**If you enable the detection cache** (`pii.detection_cache`, off by default), one nuance is added to the promise above. The reversible mapping is still per-request and still dropped when the request ends. But the cache keeps PII-derived **metadata** in process memory for up to its TTL (default 30 minutes) after a request ends: salted BLAKE2b hashes of recently scanned text fragments, plus the positions, types, scores and detector sources of the PII spans found in them. An expired entry is never served again; it is removed from memory on the first cache write after its expiry, and the whole cache is cleared at shutdown, so only a process that goes completely idle keeps its last (expired, unusable) entries longer, until that next write or shutdown. No text, no PII values, no anonymized output, and nothing on disk. The honest delta: an attacker who can already read process memory (who today sees every in-flight request and its full mapping) additionally gains, for up to the TTL after traffic stops (longer only in the idle-process case above), (a) confirmation that a specific candidate text was recently processed, since the hash salt sits in the same memory, and (b) the positions and types of PII inside documents they obtained elsewhere. They gain no raw values and no ability to reverse placeholders. HTTP cache hits require the same credential and field policy. The default scope also includes the session. Secure profiles allocate a fresh conversation partition when both a local and a recognized native session ID are absent, or the chosen ID is ambiguous. Legacy profiles retain per-credential reuse without a session header. In legacy and personal native routes the credential is the upstream token presented by the client. Enterprise mode uses the verified local key. A request without a credential gets a fresh partition. A shared credential shares a privacy boundary. With `scope: segments` immutable tool-result leaves can be reused across sessions of the same credential. With `scope: tenant` all equal leaves can. Tenants still compete for process memory, detector time and LRU capacity. In-process integrations have no HTTP identity context and an engine is its host's cache boundary.
+
 
 For GDPR/HIPAA: treat this as pseudonymization + transfer minimization, not anonymization. If you need irreversible removal, use `method: "redact"`; the shipped configs already do that for `SECRET` and mask `CREDIT_CARD`, per-type, on top of reversible placeholders for everything else ([entity overrides](configuration.md#entity-overrides-per-type-methods)). Audit it on your own data: [docs/verify.md](verify.md).
 
@@ -1789,12 +1796,12 @@ sequenceDiagram
     PVT-->>CLI: response with the real values back in place
 ```
 
-Gateway routes carry the client's own provider credentials: PrivAiTe neither
+In legacy mode, gateway routes carry the client's own provider credentials. PrivAiTe neither
 injects nor validates any key there (`PRIVAITE_API_KEYS` applies to the
 OpenAI-compatible endpoints only). The mapping between real values and
 placeholders lives in memory for the length of the request, on your machine.
 
-**The gateway routes are unauthenticated, by design. Know what that means.**
+**Legacy native routes accept callers without a local credential.**
 With `gateway.enabled: true`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
 and `POST /v1/responses` accept a request that carries no PrivAiTe key at all:
 the auth middleware skips exactly those paths, because the only credential in
@@ -1816,7 +1823,90 @@ PrivAiTe key is never sent to the provider. With `auth.enabled: false` no caller
 can prove it holds a key, so in gateway mode the route always relays: keep auth
 on, the default, if a client of the core proxy relies on that list.
 
-## Enable it
+## Access profiles
+
+These options are available on the development branch. Select `gateway.mode` in the operator's YAML.
+
+| Mode | Listener and admission | Upstream credentials |
+|---|---|---|
+| `legacy` (default) | The existing listener and open native routes | Forwarded from the CLI |
+| `personal` | Numeric loopback, or a Unix socket in a directory owned by the server with mode 0700. The secure profiles default to 127.0.0.1 when the host is omitted. | Forwarded from the CLI |
+| `enterprise` | A separate local key for each caller. A non-loopback listener requires TLS. | Forwarded independently of the local key |
+
+Set `PRIVAITE_GATEWAY_KEYS` to comma-separated local keys, one per account. Send the key in `X-PrivAiTe-Key`. Both this header and the optional `X-PrivAiTe-Session` stay at the gateway, including on the model-catalog relay. A valid core bearer still selects the local catalog. A front end can authenticate its caller with mTLS and inject the corresponding local key. It must replace any client-supplied copy. For direct TLS set `server.tls_certfile`, `server.tls_keyfile` and optionally `server.tls_client_ca` to require a trusted client certificate as well as the key. A Unix-socket listener is selected with `server.uds`.
+
+```yaml
+gateway:
+  enabled: true
+  mode: enterprise
+  max_concurrent_requests: 16
+  requests_per_minute: 120
+  content_policy:
+    system: sanitize
+    instructions: sanitize
+    tool_definitions: block_only
+    opaque_content: reject
+    unknown_fields: reject
+  tenants:                            # optional named accounts
+    support:
+      key_env: SUPPORT_GATEWAY_KEY
+      requests_per_minute: 60
+pii:
+  on_error: block
+  block_entities: [CREDIT_CARD]
+  detection_cache:
+    enabled: true
+    scope: segments
+```
+
+A named account can supply its own complete `content_policy`. Omit that section to inherit the gateway policy. A key must belong to exactly one account. The rate limit is a sliding one-minute window per credential in enterprise mode, or per installation in personal mode. The concurrency limit covers the entire request, including streaming and body reads. Both profiles require one worker for consistent in-memory quotas and a positive body size limit. Excess traffic receives HTTP 429 before the body is buffered.
+
+Secure relays use the configured protocol base URLs, require HTTPS except on numeric loopback, and refuse redirects. They ignore environment HTTP proxies. The default secure header list covers provider authorization, API version and beta negotiation, account ID, content negotiation and user agent. Operators can set `forward_headers` for additional protocol requirements. Supported query forms are `beta=true` and a numeric dotted `client_version`. The CLI disables Uvicorn access logs in the secure profiles. Provider relays log route and status, and authentication refusals log a fixed event. A reverse proxy has its own logging configuration.
+
+## Field policy
+
+With the default policy, the coverage lists below describe the existing gateway. The stricter settings let an operator narrow the accepted protocol.
+
+| Setting | Default | Other supported decisions |
+|---|---|---|
+| `system`, `instructions` | `block_only` | `sanitize` shares the request's reversible mapping with the messages. `reject` declines the field. |
+| `tool_definitions` | `passthrough` | `block_only` checks schema keys and values against `pii.block_entities`. `reject` declines tool declarations. |
+| `opaque_content` | `passthrough` | `reject` declines signed thinking, opaque Responses items, recognized binary parts and declared Base64 data URIs. |
+| `unknown_fields` | `passthrough` | `reject` admits only the protocol fields, nested carriers and value shapes the strict adapter understands. |
+
+A `block_only` field reaches the provider intact when it passes the operator's block list. Select `sanitize` for prompt pseudonymization. Strict mode understands ordinary messages, tool arguments and results, text sources, prompt variables, and common sampling options. New or unsupported provider features receive HTTP 400 before transmission. Tool inputs and outputs can contain application-defined JSON keys. Strict mode gates those keys against blocked entity types and scans their values. It also checks contiguous message text parts for detected spans crossing a part boundary. Encodings hidden inside ordinary prose and independent fragments across turns can still escape detection.
+
+The HTTP Chat Completions endpoint also applies the configured field checks. With `unknown_fields: reject` it validates nested shapes, anonymizes user and metadata values, and keeps its existing system-message anonymization. It authenticates with the core bearer key and uses the configured LiteLLM provider. Named native-gateway keys and per-tenant policies apply to Messages and Responses. The standalone Open WebUI filter and LiteLLM guardrail run in their host process and use their own settings.
+
+The strict native adapters accept Claude Code's output effort and clear-thinking context edits, and scan Codex client metadata, including its serialized turn metadata. Contiguous text checks can conservatively decline two independent prompt parts that form a detected value when joined. A paragraph boundary in the prompt preserves that separation.
+
+## Code and local tool calls
+
+Install the optional `code` extra from the branch to use `gateway.code_privacy: true`. Configure irreversible treatment for `SECRET` in `pii.anonymization.entity_overrides`. For native agent traffic, detected emails and simple hosts receive aliases in `example.invalid`. Detected absolute POSIX paths keep their directory depth and common source-file extensions. A detected span that covers exactly one Python or Java identifier token receives a valid identifier alias. A configured detector can also label a confidential identifier `CODE_IDENTIFIER` to rename its occurrences consistently. Ordinary class names keep their spelling unless detected. Aliases use a process-private key, the credential partition and, by default, the session. Reversible maps are rebuilt for each request.
+
+For example, this operator-defined Presidio pattern marks an internal class at its definition and uses, including imports. It applies to exact word matches wherever the engine scans text. Use the same provider credential and session ID across calls in personal mode to keep the alias stable.
+
+```yaml
+gateway:
+  enabled: true
+  mode: personal
+  code_privacy: true
+pii:
+  anonymization:
+    entity_overrides:
+      SECRET: {method: redact}
+  custom_patterns:
+    - entity_type: CODE_IDENTIFIER
+      pattern: '\bInternalLedger\b'
+```
+
+Complete Markdown fences labeled `python`, `py` or `java` are parsed before and after anonymization. A parse error or a change to the syntax tree shape rejects the request. This check covers syntax. Linking, imports, reflection, dynamic bindings and other languages require separate execution tests. Plain tool output without a language fence still passes through the PII engine.
+
+An operator can restrict native tool responses to single-path operations under explicit directories. For example, `gateway.tool_paths: {read_file: {argument: path, root: /srv/project}}` accepts a call to `read_file` with exactly one `path` argument. Its value must be a complete alias in the current request mapping, and the resolved original must lie under the configured root. Unknown aliases, composed paths, additional arguments and unsupported tools are withheld with HTTP 502. The local executor remains responsible for filesystem permissions and changes between validation and use.
+
+This option buffers both JSON and SSE tool responses before releasing any action data. The default cap is 4 MiB (`gateway.max_tool_response_bytes`). Text streaming therefore also waits for validation in this mode. Anthropic tool-use blocks and Responses function calls are supported. Ordinary native streaming keeps its incremental restoration when `tool_paths` is empty. [Local measurements](gateway-evaluation.md)
+
+## Enable legacy mode
 
 ```yaml
 gateway:
@@ -1877,6 +1967,8 @@ that is the durable, documented upstream.
 
 ## What is scanned (and what is not)
 
+The following lists describe the default field policy.
+
 **Anthropic Messages.** Scanned: `messages[]` content when it is a plain
 string; `text` blocks; `tool_use` input (the tool-call-argument leak) and the
 `server_tool_use` / `mcp_tool_use` input the client echoes back after a restore;
@@ -1922,7 +2014,7 @@ fails if this page and the code drift apart, in either direction.
 - Responses typed item fields scanned: `computer_call.action`, `computer_call.actions`, `local_shell_call.action`, `shell_call.action`, `web_search_call.action`, `apply_patch_call.operation`, `file_search_call.queries`, `file_search_call.results`, `code_interpreter_call.code`, `code_interpreter_call.outputs`, `program.code`, `program_output.result`
 - Responses content and output parts relayed byte-for-byte: `input_image`, `input_file`, `input_audio`, `image`, `output_image`, `computer_screenshot`
 
-The unscanned `system` and `instructions` fields matter in practice: they are
+The default treatment of `system` and `instructions` matters in practice: they are
 the agent's own prompt, and Claude Code injects your `CLAUDE.md` and project
 context there, so PII inside those reaches the provider. Keep secrets and
 personal data out of them. They are read for policy even so: both go through the
@@ -2027,7 +2119,7 @@ on the machine.
 - **Auth is relayed, not managed.** The gateway forwards whatever credentials
   the CLI sends, unchanged, for your own traffic, and the gateway routes
   themselves accept no PrivAiTe key (see [How a request flows](#how-a-request-flows):
-  open routes, `0.0.0.0` bind, no rate limit). Whether your provider's terms
+  the legacy profile has open routes, a `0.0.0.0` bind and no rate limit). Whether your provider's terms
   of service permit that traffic to transit a local proxy is between you and
   the provider: this is not a provider-supported or provider-endorsed
   integration, the `chatgpt.com` Codex backend is undocumented and could change
@@ -2036,6 +2128,59 @@ on the machine.
   [threat model](https://github.com/crp4222/PrivAiTe#threat-model) still
   applies: this is pseudonymization, not anonymization, and detection is
   best-effort.
+
+
+---
+<!-- source: docs/gateway-evaluation.md -->
+
+# Agent gateway branch evaluation
+
+The reference is PrivAiTe v0.8.2 (`27936d7`). Each load run used Python 3.12.12 on an Apple M1 Pro with 16 GiB of RAM. The timed workload used an empty hard block list. The application used the real English Presidio `light` preset and two concurrent detections. The benchmark created a fresh app and warmed its detectors before timing each configuration.
+
+## Requests reaching the provider
+
+Each simulated agent made five consecutive Responses calls. Every turn resent an expanding history containing the Acme Support README and synthetic ticket tool results from the agent fixture. A synthetic email appeared in both the agent instructions and the tool results. The HTTP transport examined the outgoing body and headers. The reference retained the email in its instructions on all 1,100 requests across two series. The enterprise policy sanitized the instructions and tool output on all 1,100 cached requests. Every request completed with HTTP 200, and zero local authentication or session headers reached the provider. [Workload fixture](https://github.com/crp4222/privaite-bench/tree/099f16a/agent_workflow/fixtures/acme_support)
+
+| Sessions | Run | Configuration | p50 ms | p95 ms | p99 ms | Requests/s | Bodies containing the email |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 10 | A | 0.8.2, shared cache | 39.9 | 71.3 | 77.9 | 219.25 | 50/50 |
+| 10 | A | Enterprise, cache off | 249.5 | 276.8 | 277.5 | 40.51 | 0/50 |
+| 10 | A | Enterprise, session cache | 41.1 | 260.0 | 268.6 | 118.60 | 0/50 |
+| 10 | B | 0.8.2, shared cache | 177.7 | 214.6 | 249.8 | 52.59 | 50/50 |
+| 10 | B | Enterprise, cache off | 922.0 | 1253.9 | 1259.6 | 10.64 | 0/50 |
+| 10 | B | Enterprise, session cache | 179.5 | 652.7 | 722.6 | 35.89 | 0/50 |
+| 100 | A | 0.8.2, shared cache | 412.0 | 478.0 | 482.3 | 237.53 | 500/500 |
+| 100 | A | Enterprise, cache off | 2298.3 | 2865.8 | 2882.4 | 42.82 | 0/500 |
+| 100 | A | Enterprise, session cache | 460.1 | 1826.6 | 1917.5 | 133.27 | 0/500 |
+| 100 | B | 0.8.2, shared cache | 1796.2 | 1921.9 | 1956.6 | 54.45 | 500/500 |
+| 100 | B | Enterprise, cache off | 9538.7 | 12639.4 | 12671.1 | 10.59 | 0/500 |
+| 100 | B | Enterprise, session cache | 1848.2 | 5786.0 | 6145.4 | 36.78 | 0/500 |
+
+Each session used a separate tenant key. Cold and warm turns both contribute to the percentiles. The isolated cache must scan the identical initial document and instructions once for every tenant. The reference shares detections across users and does less work on prompts. This accounts for part of the tail-latency difference. At 100 sessions the isolated cache logged 1,800 hits and 700 misses per run. Enabling it multiplied throughput by 3.11 in run A and 3.47 in run B. The second series ran slower for every configuration, including the unchanged v0.8.2 control. The experiment did not isolate the cause of the absolute timing variation. The timings exclude network transit and model generation. At 10 sessions each percentile is calculated from 50 observations, so p99 is the slowest observed request. [Measurements as CSV](artifacts/gateway-load.csv)
+
+In an additional shared-document replay, ten sessions of one tenant sent 50 requests. The session cache recorded 70 misses. With `scope: segments`, the same immutable tool output could be reused across those sessions and misses fell to 62. Concurrent cold requests can still duplicate work. Set `--sessions-per-tenant 10 --shared-tool` to reproduce this workload.
+
+Run the harness from this checkout with the public benchmark checked out alongside it. Set `--profile legacy` and point `PYTHONPATH` to a v0.8.2 checkout to reproduce the reference. Use `--sessions 10` for the smaller scenario.
+
+```bash
+PYTHONPATH=. HF_HUB_OFFLINE=1 .venv/bin/python scripts/bench_agent_gateway.py \
+  --fixture ../privaite-bench/agent_workflow/fixtures/acme_support \
+  --profile enterprise --sessions 100 --turns 5 --cache
+```
+
+## Protocols, fidelity and detection
+
+- A loopback HTTP server captures the outgoing bytes from Messages, token counting, Responses and Chat Completions, including the real LiteLLM transport for Chat. The tests inject synthetic values into agent prompts, structured tool inputs and outputs and text parts. Additional cases exercise metadata, tool schemas, signed thinking, nested unknown fields, JSON escapes, declared encoded content, split text, quota exhaustion and cancellation of a streaming client.
+- The Claude Code CLI used its actual Read tool to read a synthetic email from a local file and returned the exact address in two turns, both direct and through the enterprise gateway. A deterministic HTTP provider received the address directly and only its alias through the gateway. The CLI ran under a macOS sandbox with outbound access limited to the local test port. Strict sanitization also exposed a false positive. Concatenating two prompt parts ending in `SDK.` and starting with `Read` formed what Presidio classified as a URL. The gateway refused that request. Starting the custom prompt with a paragraph break allowed the task to complete.
+- An unmodified request recorded from Codex CLI on a synthetic exact-copy task was replayed offline through the enterprise gateway. Its serialized turn metadata was parsed, the provider received an email alias and the streamed reply restored the original. The final Codex check was a captured-request replay. The installed CLI also attempted to connect to its MCP service during the initial client test.
+- A loopback recorder in front of Ollama saw an email alias on all eight Ministral requests across Messages and Responses, JSON and SSE, with restoration enabled and disabled. The exact-copy task returned the original on all four restore-enabled requests and the alias on the other four. An earlier run with Qwen3 0.6B also protected the outbound bytes but often omitted or changed the value in its answer. Model behavior affects agent fidelity even when detection succeeds.
+- Controlled syntax fixtures isolate substitution from detector recall. Python and Java retained valid syntax and compiled. A second test used real Presidio with an operator-defined identifier pattern. A two-module Python import and constructor call printed 42 before and after protection. The three uses of the private class received the same alias, and both response echoes restored the source exactly. A variant with dotted attribute access was refused when the merged detection extended past the identifier and the replacement failed the syntax check. The tool-boundary fixtures check complete arguments in JSON and fragmented SSE on both native protocols. A refused stream releases no action event.
+- The actual Unix-socket listener returned HTTP 200 from a private directory. Direct mTLS on loopback accepted the ephemeral client certificate and refused the handshake without one. An isolated credential and field policy can reuse cached spans. An identical text sent under a different tenant key produces a cache miss.
+- All 1,607 documents in the public text suite completed for each of the three PrivAiTe presets, for a total of 4,821 evaluations. On the README's three held-out corpora (TAB, PIILO and Privy, 627 documents per preset), the local checkout protected **44.82%** of direct identifiers with `light`, **72.67%** with `onnx` and **82.90%** with `minilm`. All three agree with the published rate at one decimal place. Their respective precision figures were 64.05%, 66.53% and 83.49%. These are macro averages using the public scorer. The benchmark worker imported the local branch from its editable checkout. [Benchmark source](https://github.com/crp4222/privaite-bench)
+- A real Transformers token classification pipeline with a seeded miniature BERT model returned the same 475 predicted spans when the within-document batch size changed from one to four. Eight model forwards became two. The shipped MiniLM ONNX model has a fixed batch dimension of one.
+- The release check builds the wheel and source archive twice and compares their SHA-256 digests. The Docker publishing workflow requests a BuildKit SBOM and provenance attestation. The local runtime inventory includes 98 resolved Python dependencies for the `code` extra on the test machine. It validates against the CycloneDX 1.6 JSON schema. A targeted PyPI advisory check on 2026-11-22 found no known advisories for the three new pinned Tree-sitter packages. [Runtime SBOM](artifacts/gateway-evaluation.cdx.json)
+
+These results cover the workloads above. Syntax-tree equivalence does not prove program equivalence. The strict path-tool mode currently accepts a single exact path argument, buffers a bounded response before releasing it, and depends on the client filesystem seeing the same roots. Multi-host quotas, distributed sessions, and a general cross-language symbol resolver are outside this implementation.
 
 
 ---

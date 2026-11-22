@@ -43,11 +43,18 @@ providers:
 
 # Agent CLI gateway (opt-in, off by default): native routes for Claude Code
 # (Anthropic Messages, validated live) and Codex (OpenAI Responses, beta).
-# Gateway routes relay the client's own provider credentials as-is; PrivAiTe
-# injects and validates no key there. Enable pii.detection_cache below for
+# Legacy mode relays the client's provider credentials. Enterprise mode checks
+# X-PrivAiTe-Key separately and strips it from every upstream request. Enable pii.detection_cache below for
 # agent sessions. See docs/gateway.md.
 # gateway:
 #   enabled: true
+#   mode: personal       # loopback; enterprise requires separate local keys
+#   content_policy:
+#     system: sanitize
+#     instructions: sanitize
+#     tool_definitions: block_only
+#     opaque_content: reject
+#     unknown_fields: reject
 #   anthropic:
 #     base_url: "https://api.anthropic.com/v1"
 #   openai_responses:                          # beta (Codex)

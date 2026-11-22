@@ -19,7 +19,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,code]"
 
       - name: Download spaCy models
         run: |
@@ -51,8 +51,8 @@ jobs:
 
       - name: Build
         run: |
-          python -m pip install --upgrade build
-          python -m build
+          python -m pip install build==1.5.0
+          python scripts/build_release.py
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

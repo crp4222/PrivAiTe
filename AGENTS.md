@@ -123,8 +123,8 @@ gate) is NOT automatically true here. Check both.
   just a string); an Anthropic block type this build does not know is scanned
   through an allowlist of plaintext field names, never relayed raw. Relayed
   byte-for-byte: `thinking`/`redacted_thinking`, binary and opaque payloads,
-  and the Responses opaque item types. The agent's own prompt (`system`,
-  `instructions`) is the one field read but not rewritten: it goes through
+  and the Responses opaque item types. Under the default field policy the agent's own prompt (`system`,
+  `instructions`) is read without being rewritten: it goes through
   `PIIEngine.gate_document`, so `block_entities` still rejects the request while
   the prompt reaches the provider verbatim. The exact frozensets are documented
   in `docs/gateway.md` and pinned by `tests/test_gateway/test_gateway_docs.py`:
@@ -154,8 +154,7 @@ gate) is NOT automatically true here. Check both.
   proxy must be able to decode what comes back), duplicate header names are
   relayed verbatim as a list of pairs, an upstream timeout maps to 504 and a
   transport failure to 502.
-- **Auth**: gateway paths are deliberately skipped by `AuthMiddleware` when
-  gateway mode is on (the only credential in the request is the client's own
+- **Auth**: legacy native gateway paths skip local credentials (the only credential in the request is the client's own
   upstream token). With the default `server.host: 0.0.0.0` and no rate limit,
   an exposed port plus gateway mode is an open endpoint. Documented in
   `docs/gateway.md`; do not "fix" it silently in either direction.
@@ -164,6 +163,13 @@ gate) is NOT automatically true here. Check both.
   PrivAiTe's list to that caller and relays everyone else to the Responses
   upstream (Codex needs its upstream catalog). A valid PrivAiTe key never
   leaves; with auth disabled the route always relays.
+
+- **Development profiles** in `docs/gateway.md`: enterprise authenticates the local
+  header before reading the body. Both local headers must stay off the upstream
+  request. Strict adapters reject unknown protocol shapes and preserve the
+  configured decision for signed content. Cache hits require the same credential
+  and policy. Session and tool-result scopes share bounded span metadata only.
+  Guarded tool responses are withheld until each path is verified, including SSE.
 
 ## Streaming handler (`privaite/streaming/handler.py`)
 

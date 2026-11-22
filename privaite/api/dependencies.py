@@ -37,8 +37,12 @@ def record_pii_counts(request: Request, counts: dict[str, int]) -> None:
     tracker = getattr(request.app.state, "pii_tracker", None)
     if not tracker or not counts:
         return
-    session_id = request.headers.get(
-        "x-session-id",
-        request.headers.get("authorization", "anonymous"),
-    )
+    tenant = getattr(request.state, "tenant_id", None)
+    if tenant is not None and get_config(request).gateway.mode == "enterprise":
+        session_id = tenant.hex()
+    else:
+        session_id = request.headers.get(
+            "x-session-id",
+            request.headers.get("authorization", "anonymous"),
+        )
     tracker.record(session_id, counts)

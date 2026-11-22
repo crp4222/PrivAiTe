@@ -93,6 +93,8 @@ def make_gateway_app(
     gateway_enabled: bool = True,
     detector: PIIDetector | None = None,
     block_entities: list[str] | None = None,
+    gateway_options: dict | None = None,
+    pii_options: dict | None = None,
 ):
     config = PrivAiTeConfig(
         server=ServerConfig(host="127.0.0.1", port=8400),
@@ -101,11 +103,17 @@ def make_gateway_app(
         pii=PIIConfig(
             enabled=pii_enabled,
             detectors=DetectorsConfig(presidio=PresidioDetectorConfig(enabled=False)),
-            anonymization=AnonymizationConfig(method="placeholder"),
+            anonymization=AnonymizationConfig(
+                method="placeholder",
+                entity_overrides={"SECRET": {"method": "redact"}}
+                if (gateway_options or {}).get("code_privacy")
+                else {},
+            ),
             deanonymization=DeanonymizationConfig(enabled=deanonymize),
             block_entities=block_entities or [],
+            **(pii_options or {}),
         ),
-        gateway=GatewayConfig(enabled=gateway_enabled),
+        gateway=GatewayConfig(enabled=gateway_enabled, **(gateway_options or {})),
         logging=LoggingConfig(format="text", level="debug"),
     )
     app = create_app(config)

@@ -33,12 +33,12 @@ sequenceDiagram
     PVT-->>CLI: response with the real values back in place
 ```
 
-Gateway routes carry the client's own provider credentials: PrivAiTe neither
+In legacy mode, gateway routes carry the client's own provider credentials. PrivAiTe neither
 injects nor validates any key there (`PRIVAITE_API_KEYS` applies to the
 OpenAI-compatible endpoints only). The mapping between real values and
 placeholders lives in memory for the length of the request, on your machine.
 
-**The gateway routes are unauthenticated, by design. Know what that means.**
+**Legacy native routes accept callers without a local credential.**
 With `gateway.enabled: true`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
 and `POST /v1/responses` accept a request that carries no PrivAiTe key at all:
 the auth middleware skips exactly those paths, because the only credential in
@@ -60,7 +60,90 @@ PrivAiTe key is never sent to the provider. With `auth.enabled: false` no caller
 can prove it holds a key, so in gateway mode the route always relays: keep auth
 on, the default, if a client of the core proxy relies on that list.
 
-## Enable it
+## Access profiles
+
+These options are available on the development branch. Select `gateway.mode` in the operator's YAML.
+
+| Mode | Listener and admission | Upstream credentials |
+|---|---|---|
+| `legacy` (default) | The existing listener and open native routes | Forwarded from the CLI |
+| `personal` | Numeric loopback, or a Unix socket in a directory owned by the server with mode 0700. The secure profiles default to 127.0.0.1 when the host is omitted. | Forwarded from the CLI |
+| `enterprise` | A separate local key for each caller. A non-loopback listener requires TLS. | Forwarded independently of the local key |
+
+Set `PRIVAITE_GATEWAY_KEYS` to comma-separated local keys, one per account. Send the key in `X-PrivAiTe-Key`. Both this header and the optional `X-PrivAiTe-Session` stay at the gateway, including on the model-catalog relay. A valid core bearer still selects the local catalog. A front end can authenticate its caller with mTLS and inject the corresponding local key. It must replace any client-supplied copy. For direct TLS set `server.tls_certfile`, `server.tls_keyfile` and optionally `server.tls_client_ca` to require a trusted client certificate as well as the key. A Unix-socket listener is selected with `server.uds`.
+
+```yaml
+gateway:
+  enabled: true
+  mode: enterprise
+  max_concurrent_requests: 16
+  requests_per_minute: 120
+  content_policy:
+    system: sanitize
+    instructions: sanitize
+    tool_definitions: block_only
+    opaque_content: reject
+    unknown_fields: reject
+  tenants:                            # optional named accounts
+    support:
+      key_env: SUPPORT_GATEWAY_KEY
+      requests_per_minute: 60
+pii:
+  on_error: block
+  block_entities: [CREDIT_CARD]
+  detection_cache:
+    enabled: true
+    scope: segments
+```
+
+A named account can supply its own complete `content_policy`. Omit that section to inherit the gateway policy. A key must belong to exactly one account. The rate limit is a sliding one-minute window per credential in enterprise mode, or per installation in personal mode. The concurrency limit covers the entire request, including streaming and body reads. Both profiles require one worker for consistent in-memory quotas and a positive body size limit. Excess traffic receives HTTP 429 before the body is buffered.
+
+Secure relays use the configured protocol base URLs, require HTTPS except on numeric loopback, and refuse redirects. They ignore environment HTTP proxies. The default secure header list covers provider authorization, API version and beta negotiation, account ID, content negotiation and user agent. Operators can set `forward_headers` for additional protocol requirements. Supported query forms are `beta=true` and a numeric dotted `client_version`. The CLI disables Uvicorn access logs in the secure profiles. Provider relays log route and status, and authentication refusals log a fixed event. A reverse proxy has its own logging configuration.
+
+## Field policy
+
+With the default policy, the coverage lists below describe the existing gateway. The stricter settings let an operator narrow the accepted protocol.
+
+| Setting | Default | Other supported decisions |
+|---|---|---|
+| `system`, `instructions` | `block_only` | `sanitize` shares the request's reversible mapping with the messages. `reject` declines the field. |
+| `tool_definitions` | `passthrough` | `block_only` checks schema keys and values against `pii.block_entities`. `reject` declines tool declarations. |
+| `opaque_content` | `passthrough` | `reject` declines signed thinking, opaque Responses items, recognized binary parts and declared Base64 data URIs. |
+| `unknown_fields` | `passthrough` | `reject` admits only the protocol fields, nested carriers and value shapes the strict adapter understands. |
+
+A `block_only` field reaches the provider intact when it passes the operator's block list. Select `sanitize` for prompt pseudonymization. Strict mode understands ordinary messages, tool arguments and results, text sources, prompt variables, and common sampling options. New or unsupported provider features receive HTTP 400 before transmission. Tool inputs and outputs can contain application-defined JSON keys. Strict mode gates those keys against blocked entity types and scans their values. It also checks contiguous message text parts for detected spans crossing a part boundary. Encodings hidden inside ordinary prose and independent fragments across turns can still escape detection.
+
+The HTTP Chat Completions endpoint also applies the configured field checks. With `unknown_fields: reject` it validates nested shapes, anonymizes user and metadata values, and keeps its existing system-message anonymization. It authenticates with the core bearer key and uses the configured LiteLLM provider. Named native-gateway keys and per-tenant policies apply to Messages and Responses. The standalone Open WebUI filter and LiteLLM guardrail run in their host process and use their own settings.
+
+The strict native adapters accept Claude Code's output effort and clear-thinking context edits, and scan Codex client metadata, including its serialized turn metadata. Contiguous text checks can conservatively decline two independent prompt parts that form a detected value when joined. A paragraph boundary in the prompt preserves that separation.
+
+## Code and local tool calls
+
+Install the optional `code` extra from the branch to use `gateway.code_privacy: true`. Configure irreversible treatment for `SECRET` in `pii.anonymization.entity_overrides`. For native agent traffic, detected emails and simple hosts receive aliases in `example.invalid`. Detected absolute POSIX paths keep their directory depth and common source-file extensions. A detected span that covers exactly one Python or Java identifier token receives a valid identifier alias. A configured detector can also label a confidential identifier `CODE_IDENTIFIER` to rename its occurrences consistently. Ordinary class names keep their spelling unless detected. Aliases use a process-private key, the credential partition and, by default, the session. Reversible maps are rebuilt for each request.
+
+For example, this operator-defined Presidio pattern marks an internal class at its definition and uses, including imports. It applies to exact word matches wherever the engine scans text. Use the same provider credential and session ID across calls in personal mode to keep the alias stable.
+
+```yaml
+gateway:
+  enabled: true
+  mode: personal
+  code_privacy: true
+pii:
+  anonymization:
+    entity_overrides:
+      SECRET: {method: redact}
+  custom_patterns:
+    - entity_type: CODE_IDENTIFIER
+      pattern: '\bInternalLedger\b'
+```
+
+Complete Markdown fences labeled `python`, `py` or `java` are parsed before and after anonymization. A parse error or a change to the syntax tree shape rejects the request. This check covers syntax. Linking, imports, reflection, dynamic bindings and other languages require separate execution tests. Plain tool output without a language fence still passes through the PII engine.
+
+An operator can restrict native tool responses to single-path operations under explicit directories. For example, `gateway.tool_paths: {read_file: {argument: path, root: /srv/project}}` accepts a call to `read_file` with exactly one `path` argument. Its value must be a complete alias in the current request mapping, and the resolved original must lie under the configured root. Unknown aliases, composed paths, additional arguments and unsupported tools are withheld with HTTP 502. The local executor remains responsible for filesystem permissions and changes between validation and use.
+
+This option buffers both JSON and SSE tool responses before releasing any action data. The default cap is 4 MiB (`gateway.max_tool_response_bytes`). Text streaming therefore also waits for validation in this mode. Anthropic tool-use blocks and Responses function calls are supported. Ordinary native streaming keeps its incremental restoration when `tool_paths` is empty. [Local measurements](gateway-evaluation.md)
+
+## Enable legacy mode
 
 ```yaml
 gateway:
@@ -121,6 +204,8 @@ that is the durable, documented upstream.
 
 ## What is scanned (and what is not)
 
+The following lists describe the default field policy.
+
 **Anthropic Messages.** Scanned: `messages[]` content when it is a plain
 string; `text` blocks; `tool_use` input (the tool-call-argument leak) and the
 `server_tool_use` / `mcp_tool_use` input the client echoes back after a restore;
@@ -166,7 +251,7 @@ fails if this page and the code drift apart, in either direction.
 - Responses typed item fields scanned: `computer_call.action`, `computer_call.actions`, `local_shell_call.action`, `shell_call.action`, `web_search_call.action`, `apply_patch_call.operation`, `file_search_call.queries`, `file_search_call.results`, `code_interpreter_call.code`, `code_interpreter_call.outputs`, `program.code`, `program_output.result`
 - Responses content and output parts relayed byte-for-byte: `input_image`, `input_file`, `input_audio`, `image`, `output_image`, `computer_screenshot`
 
-The unscanned `system` and `instructions` fields matter in practice: they are
+The default treatment of `system` and `instructions` matters in practice: they are
 the agent's own prompt, and Claude Code injects your `CLAUDE.md` and project
 context there, so PII inside those reaches the provider. Keep secrets and
 personal data out of them. They are read for policy even so: both go through the
@@ -271,7 +356,7 @@ on the machine.
 - **Auth is relayed, not managed.** The gateway forwards whatever credentials
   the CLI sends, unchanged, for your own traffic, and the gateway routes
   themselves accept no PrivAiTe key (see [How a request flows](#how-a-request-flows):
-  open routes, `0.0.0.0` bind, no rate limit). Whether your provider's terms
+  the legacy profile has open routes, a `0.0.0.0` bind and no rate limit). Whether your provider's terms
   of service permit that traffic to transit a local proxy is between you and
   the provider: this is not a provider-supported or provider-endorsed
   integration, the `chatgpt.com` Codex backend is undocumented and could change

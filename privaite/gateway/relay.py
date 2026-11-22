@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator, Iterable, Mapping
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
+from urllib.request import Request
 
 import httpx
 from fastapi.responses import JSONResponse
 
+from privaite.gateway.access import KEY_HEADER, SESSION_HEADER
 from privaite.utils.errors import openai_error
 
 logger = logging.getLogger("privaite.gateway.relay")
@@ -38,6 +41,8 @@ _NEVER_FORWARD = frozenset(
         "transfer-encoding",
         "connection",
         "accept-encoding",
+        KEY_HEADER,
+        SESSION_HEADER,
     }
 )
 
@@ -55,8 +60,21 @@ _STRIP_RESPONSE_HEADERS = frozenset(
 )
 
 
-def create_gateway_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT, follow_redirects=False)
+class _NoCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie: Cookie, request: Request) -> bool:
+        return False
+
+
+def create_gateway_client(*, secure: bool = False) -> httpx.AsyncClient:
+    # A shared relay must never remember one caller's upstream Set-Cookie.
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=10, read=120, write=60, pool=10)
+        if secure
+        else UPSTREAM_TIMEOUT,
+        follow_redirects=False,
+        trust_env=not secure,
+        cookies=CookieJar(policy=_NoCookies()),
+    )
 
 
 def forward_request_headers(
@@ -100,6 +118,8 @@ async def send_upstream(
     headers: list[tuple[str, str]],
     content: bytes | None,
     method: str = "POST",
+    *,
+    secure: bool = False,
 ) -> httpx.Response | JSONResponse:
     """Send the request upstream, always in streaming mode: the caller decides
     from the response content type whether to buffer+restore or stream through.
@@ -108,12 +128,16 @@ async def send_upstream(
         method, url, params=query or None, headers=headers, content=content
     )
     try:
-        return await client.send(request, stream=True)
+        response = await client.send(request, stream=True)
+        if secure and response.is_redirect:
+            await response.aclose()
+            return openai_error("Gateway declined a provider redirect.", "provider_error", 502)
+        return response
     except httpx.TimeoutException:
-        logger.error("gateway upstream timed out: %s %s", method, url)
+        logger.error("gateway upstream timed out (%s)", method)
         return openai_error("Provider request timed out.", "timeout_error", 504, "timeout")
     except httpx.HTTPError:
-        logger.error("gateway upstream request failed: %s %s", method, url)
+        logger.error("gateway upstream request failed (%s)", method)
         return openai_error(
             "An error occurred with the provider.", "server_error", 502, "provider_error"
         )

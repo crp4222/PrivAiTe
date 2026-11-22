@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from privaite.api.router import api_router
 from privaite.config.schema import PrivAiTeConfig
 from privaite.middleware.auth import AuthMiddleware
+from privaite.middleware.gateway import GatewayAdmissionMiddleware
 from privaite.middleware.limits import RequestSizeLimitMiddleware
 from privaite.providers.router import ProviderRouter
 from privaite.utils.logging import setup_logging
@@ -27,7 +28,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if config.gateway.enabled:
         from privaite.gateway.relay import create_gateway_client
 
-        app.state.gateway_client = create_gateway_client()
+        app.state.gateway_client = create_gateway_client(secure=config.gateway.mode != "legacy")
         logger.info("Gateway mode enabled")
 
     if config.auth.enabled and not get_api_keys():
@@ -97,11 +98,21 @@ def create_app(config: PrivAiTeConfig | None = None) -> FastAPI:
     )
 
     app.state.config = config
+    if config.gateway.code_privacy:
+        from privaite.gateway.code_privacy import CodePrivacy
+
+        app.state.code_policy = CodePrivacy()
+    if config.gateway.mode == "enterprise":
+        from privaite.gateway.access import gateway_keys
+
+        app.state.gateway_keys = gateway_keys(config.gateway)
 
     # Starlette runs the LAST added middleware first. Auth must be outermost:
     # it only reads headers, so an unauthenticated request is rejected before
     # the size limiter buffers up to max_request_bytes of body for it.
     app.add_middleware(RequestSizeLimitMiddleware, max_bytes=config.server.max_request_bytes)
+    if config.gateway.enabled or config.pii.detection_cache.enabled:
+        app.add_middleware(GatewayAdmissionMiddleware, config=config)
     app.add_middleware(AuthMiddleware)
     app.include_router(api_router)
 

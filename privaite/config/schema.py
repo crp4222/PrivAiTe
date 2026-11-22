@@ -78,6 +78,10 @@ class ServerConfig(StrictModel):
     workers: int = 1
     log_level: str = "info"
     max_request_bytes: int = 10_000_000
+    uds: str | None = None
+    tls_certfile: str | None = None
+    tls_keyfile: str | None = None
+    tls_client_ca: str | None = None
 
 
 class AuthConfig(StrictModel):
@@ -238,7 +242,7 @@ class _PrivacyFilterDetectorConfig(StrictModel):
 
 class MLModelDetectorConfig(_PrivacyFilterDetectorConfig):
     torch_dtype: str = "float16"
-    batch_size: int = 1
+    batch_size: int = Field(default=1, ge=1, le=32)
 
 
 class OnnxDetectorConfig(_PrivacyFilterDetectorConfig):
@@ -284,6 +288,7 @@ class MiniLMDetectorConfig(StrictModel):
 
 class BertNERDetectorConfig(StrictModel):
     enabled: bool = False
+    batch_size: int = Field(default=1, ge=1, le=32)
     model_name: str = "dslim/bert-base-NER"
     # The built-in model is pinned to an immutable commit; None follows main.
     revision: str | None = _BERT_NER_REVISION
@@ -394,8 +399,12 @@ class DetectionCacheConfig(StrictModel):
     # the whole cache at shutdown, so only a process that goes completely idle
     # holds its last (expired, unusable) entries longer, until that next write
     # or shutdown. See the README threat model before enabling in multi-user
-    # deployments (dedup timing side channel across auth keys).
+    # deployments (metadata retention and shared capacity).
     enabled: bool = False
+    # HTTP keys include the caller and policy. Secure session scopes require
+    # an identifiable conversation to reuse dialogue across requests.
+    scope: Literal["session", "segments", "tenant"] = "session"
+    max_spans: int = Field(default=65536, ge=1)
     max_entries: int = Field(default=4096, ge=1)
     # 30 minutes: long enough to span an agent session's think time between
     # turns, short enough that the metadata does not linger for hours.
@@ -581,13 +590,39 @@ class GatewayUpstreamConfig(StrictModel):
     forward_headers: list[str] | None = None
 
 
+class GatewayContentPolicy(StrictModel):
+    system: Literal["block_only", "sanitize", "reject"] = "block_only"
+    instructions: Literal["block_only", "sanitize", "reject"] = "block_only"
+    tool_definitions: Literal["passthrough", "block_only", "reject"] = "passthrough"
+    opaque_content: Literal["passthrough", "reject"] = "passthrough"
+    unknown_fields: Literal["passthrough", "reject"] = "passthrough"
+
+
+class GatewayTenantConfig(StrictModel):
+    key_env: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    content_policy: GatewayContentPolicy | None = None
+    requests_per_minute: int | None = Field(default=None, ge=1)
+
+
+class ToolPathRule(StrictModel):
+    argument: str = Field(min_length=1)
+    root: str = Field(pattern=r"^/")
+
+
 class GatewayConfig(StrictModel):
     # Opt-in agent-CLI gateway: relays Anthropic Messages and OpenAI Responses
     # traffic through the same scrub/restore engine. The client authenticates
-    # itself to the upstream with its own token; PrivAiTe neither injects nor
-    # validates credentials on gateway routes. Off by default so nothing about
-    # the proxy changes when disabled.
+    # itself to the upstream with its own token. Enterprise access uses a
+    # separate PrivAiTe credential. Legacy mode preserves the native relay.
     enabled: bool = False
+    mode: Literal["legacy", "personal", "enterprise"] = "legacy"
+    content_policy: GatewayContentPolicy = Field(default_factory=GatewayContentPolicy)
+    max_concurrent_requests: int = Field(default=16, ge=1)
+    requests_per_minute: int = Field(default=120, ge=1)
+    tenants: dict[str, GatewayTenantConfig] = Field(default_factory=dict)
+    code_privacy: bool = False
+    tool_paths: dict[str, ToolPathRule] = Field(default_factory=dict)
+    max_tool_response_bytes: int = Field(default=4_194_304, ge=1)
     anthropic: GatewayUpstreamConfig = Field(
         default_factory=lambda: GatewayUpstreamConfig(base_url="https://api.anthropic.com/v1")
     )
@@ -603,3 +638,56 @@ class PrivAiTeConfig(StrictModel):
     pii: PIIConfig = Field(default_factory=PIIConfig)
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+
+    @model_validator(mode="after")
+    def _gateway_safety(self) -> PrivAiTeConfig:
+        server = self.server
+        if bool(server.tls_certfile) != bool(server.tls_keyfile) or (
+            server.tls_client_ca and not server.tls_certfile
+        ):
+            raise ValueError("TLS requires a certificate and its private key")
+        if self.gateway.tenants and self.gateway.mode != "enterprise":
+            raise ValueError("named gateway tenants require enterprise mode")
+        methods = self.pii.anonymization
+        secret = methods.entity_overrides.get("SECRET")
+        if self.gateway.code_privacy and (secret.method if secret else methods.method) not in (
+            "mask",
+            "redact",
+        ):
+            raise ValueError("code_privacy requires irreversible anonymization for SECRET")
+        if self.gateway.tool_paths and (
+            self.pii.deanonymization.fuzzy_matching or not self.pii.deanonymization.enabled
+        ):
+            raise ValueError("tool_paths requires exact restoration")
+        if (
+            self.gateway.mode == "legacy"
+            and not self.gateway.code_privacy
+            and not self.gateway.tool_paths
+            and self.gateway.content_policy == GatewayContentPolicy()
+        ):
+            return self
+        if not self.gateway.enabled or not self.pii.enabled or self.pii.on_error != "block":
+            raise ValueError(
+                "gateway policies require gateway.enabled, pii.enabled and on_error=block"
+            )
+        if (
+            self.gateway.content_policy.system == "sanitize"
+            and self.pii.passthrough.system_messages
+        ):
+            raise ValueError("system sanitization conflicts with pii.passthrough.system_messages")
+        if self.gateway.mode == "legacy":
+            return self
+        from privaite.gateway.network import check_listener, check_upstream
+
+        if "host" not in server.model_fields_set:
+            server.host = "127.0.0.1"
+        check_listener(self.gateway.mode, server, server.host)
+        if server.workers != 1 or server.max_request_bytes < 1:
+            raise ValueError(
+                "secure gateway modes require one worker and a positive request size limit"
+            )
+        if self.gateway.mode == "enterprise" and not self.auth.enabled:
+            raise ValueError("enterprise mode requires authentication on core endpoints")
+        for upstream in (self.gateway.anthropic, self.gateway.openai_responses):
+            check_upstream(upstream.base_url)
+        return self
