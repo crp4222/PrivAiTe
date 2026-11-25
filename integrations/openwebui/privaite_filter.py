@@ -47,17 +47,20 @@ async def _restore_arguments(engine: Any, arguments: str, mapping: Any) -> str:
     string. Plain substitution would splice a raw quote, backslash or newline
     from the original into a JSON string literal and the client's json.loads of
     the arguments would fail; restore on the parsed tree and re-encode instead
-    (core parity: PIIEngine._deanonymize_arguments). When nothing changes, or
-    the string is not JSON, the previous behaviour is kept byte for byte."""
-    plain = await engine.process_response(arguments, mapping)
-    if plain == arguments:
-        return arguments
+    (core parity: PIIEngine._deanonymize_arguments). The parse comes first,
+    never after a look for the placeholder in the raw string: an encoder may
+    spell it `\\u003cPERSON_1\\u003e` (Go does, so Ollama's OpenAI-compatible
+    routes do), which only the parsed value shows. When nothing changes the
+    provider's own bytes are kept; a string that is not JSON gets the plain
+    restore."""
     try:
         parsed = json.loads(arguments)
-    except ValueError:
-        # Not JSON: the plain string restore is all there is.
-        return plain
-    return json.dumps(await _restore_json_tree(engine, parsed, mapping), ensure_ascii=False)
+    except (ValueError, RecursionError):
+        return await engine.process_response(arguments, mapping)
+    restored = await _restore_json_tree(engine, parsed, mapping)
+    if restored == parsed:
+        return arguments
+    return json.dumps(restored, ensure_ascii=False)
 
 
 _LANG_MODELS = {

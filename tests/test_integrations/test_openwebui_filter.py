@@ -474,3 +474,33 @@ def test_a_preset_the_installed_privaite_predates_names_the_upgrade():
 
     with pytest.raises(RuntimeError, match="upgrade privaite"):
         module._require_preset(OldConfig, "minilm")
+
+
+@pytest.mark.asyncio
+async def test_outlet_restores_a_json_escaped_placeholder_in_arguments():
+    # Go's JSON encoder writes < and > as \u003c and \u003e, so a provider
+    # built on it (Ollama's OpenAI-compatible routes) returns the placeholder
+    # that way inside the arguments string.
+    module = _load_filter()
+    flt = module.Filter()
+    flt.valves.preset = "light"
+    flt.valves.languages = "en"
+
+    meta: dict = {}
+    body = await flt.inlet({"messages": [{"role": "user", "content": "I am Marie Dupont"}]}, meta)
+    placeholder = body["messages"][0]["content"].replace("I am ", "")
+    escaped = json.dumps({"recipient": placeholder}).replace("<", "\\u003c").replace(">", "\\u003e")
+    assert placeholder not in escaped
+    # A literal backslash followed by u003c is text: its bytes survive.
+    literal = escaped.replace("\\u", "\\\\u")
+    output = [
+        {"type": "function_call", "name": "send_email", "arguments": escaped},
+        {"type": "function_call", "name": "send_email", "arguments": literal},
+    ]
+
+    reply = {"messages": [{"role": "assistant", "content": "", "output": output}]}
+    out = await flt.outlet(reply, meta)
+
+    restored = out["messages"][0]["output"]
+    assert json.loads(restored[0]["arguments"]) == {"recipient": "Marie Dupont"}
+    assert restored[1]["arguments"] == literal

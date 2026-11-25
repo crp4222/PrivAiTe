@@ -223,13 +223,6 @@ class _StreamRestorer:
                 yield _drain_chunk(template, key, remaining)
 
 
-def _json_escape(value: str) -> str:
-    """The JSON string-literal encoding of value, without the surrounding
-    quotes: what a restored original must look like when spliced into streamed
-    argument fragments. Mirrors privaite.streaming.buffer.json_escape."""
-    return json.dumps(value, ensure_ascii=False)[1:-1]
-
-
 async def _restore_json_tree(engine: Any, value: Any, mapping: Any) -> Any:
     """Restore every string leaf of a parsed JSON document (keys are not
     rewritten, mirroring the core engine's walker)."""
@@ -243,21 +236,24 @@ async def _restore_json_tree(engine: Any, value: Any, mapping: Any) -> Any:
 
 
 async def _restore_arguments(engine: Any, arguments: str, mapping: Any) -> str:
-    """Restore a tool/function call's `arguments`: a JSON document inside a
+    """Restore a function-call item's `arguments`: a JSON document inside a
     string. Plain substitution would splice a raw quote, backslash or newline
     from the original into a JSON string literal and the client's json.loads of
     the arguments would fail; restore on the parsed tree and re-encode instead
-    (core parity: PIIEngine._deanonymize_arguments). When nothing changes, or
-    the string is not JSON, the previous behaviour is kept byte for byte."""
-    plain = await engine.process_response(arguments, mapping)
-    if plain == arguments:
-        return arguments
+    (core parity: PIIEngine._deanonymize_arguments). The parse comes first,
+    never after a look for the placeholder in the raw string: an encoder may
+    spell it `\\u003cPERSON_1\\u003e` (Go does, so Ollama's OpenAI-compatible
+    routes do), which only the parsed value shows. When nothing changes the
+    provider's own bytes are kept; a string that is not JSON gets the plain
+    restore."""
     try:
         parsed = json.loads(arguments)
-    except ValueError:
-        # Not JSON: the plain string restore is all there is.
-        return plain
-    return json.dumps(await _restore_json_tree(engine, parsed, mapping), ensure_ascii=False)
+    except (ValueError, RecursionError):
+        return await engine.process_response(arguments, mapping)
+    restored = await _restore_json_tree(engine, parsed, mapping)
+    if restored == parsed:
+        return arguments
+    return json.dumps(restored, ensure_ascii=False)
 
 
 # The presets this guardrail offers; an unknown value falls back to "onnx".
@@ -792,18 +788,18 @@ class PrivaiteGuardrail(CustomGuardrail):
             return
 
         from privaite.pii.mapping import PIIMapping
-        from privaite.streaming.buffer import StreamingDeAnonymizer
+        from privaite.streaming.buffer import StreamingDeAnonymizer, json_escaped_mapping
 
         mapping = PIIMapping()
+        for fake, original in fakes.items():
+            mapping.add(original, fake, "PII")
         # Second mapping for the argument channels: their fragments are JSON
         # source text, so the original has to arrive JSON-escaped or the
         # client's parse of the reassembled arguments fails on a quote, a
-        # backslash or a newline. (Placeholders need no escaping, so the fakes
-        # are the same on both sides.)
-        json_mapping = PIIMapping()
-        for fake, original in fakes.items():
-            mapping.add(original, fake, "PII")
-            json_mapping.add(_json_escape(original), fake, "PII")
+        # backslash or a newline. Built by the core, not here: the mapping it
+        # returns also tells the buffer to read an escaped placeholder
+        # (`\u003cPERSON_1\u003e`, as Go encoders write it) as the placeholder.
+        json_mapping = json_escaped_mapping(mapping)
 
         restorer = _StreamRestorer(mapping, json_mapping, StreamingDeAnonymizer)
         async for chunk in response:

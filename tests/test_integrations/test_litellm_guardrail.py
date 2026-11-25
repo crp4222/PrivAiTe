@@ -1820,3 +1820,63 @@ def test_a_preset_the_installed_privaite_predates_names_the_upgrade():
 
     with pytest.raises(RuntimeError, match="upgrade privaite"):
         module._require_preset(OldConfig, "ultrafast")
+
+
+# Go's JSON encoder writes < and > as \u003c and \u003e, so a provider built
+# on it (Ollama's OpenAI-compatible routes) returns the placeholder like this.
+_ESCAPED_ARGS = '{"to": "\\u003cLOCATION_1\\u003e"}'
+
+
+@pytest.mark.asyncio
+async def test_post_call_restores_a_json_escaped_placeholder_in_arguments():
+    gr = _guardrail()
+    message = types.SimpleNamespace(
+        content=None,
+        tool_calls=[types.SimpleNamespace(function=types.SimpleNamespace(arguments=_ESCAPED_ARGS))],
+        function_call=types.SimpleNamespace(arguments=_ESCAPED_ARGS),
+    )
+    chat = types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+    data = {"metadata": {"privaite_map": dict(_SPECIALS_MAP)}}
+    out = await gr.async_post_call_success_hook(data, None, chat)
+    restored = out.choices[0].message
+    assert json.loads(restored.tool_calls[0].function.arguments) == {"to": _SPECIALS_ORIGINAL}
+    assert json.loads(restored.function_call.arguments) == {"to": _SPECIALS_ORIGINAL}
+
+    # A literal backslash followed by u003c is text: its bytes survive.
+    literal = '{"to":"\\\\u003cLOCATION_1\\\\u003e"}'
+    responses = types.SimpleNamespace(
+        choices=None,
+        output=[
+            {"type": "function_call", "arguments": _ESCAPED_ARGS},
+            {"type": "function_call", "arguments": literal},
+        ],
+    )
+    data = {"metadata": {"privaite_map": dict(_SPECIALS_MAP)}}
+    out = await gr.async_post_call_success_hook(data, None, responses)
+    assert json.loads(out.output[0]["arguments"]) == {"to": _SPECIALS_ORIGINAL}
+    assert out.output[1]["arguments"] == literal
+
+
+@pytest.mark.asyncio
+async def test_streaming_restores_a_json_escaped_placeholder_in_arguments():
+    gr = _guardrail()
+    data = {"metadata": {"privaite_map": dict(_SPECIALS_MAP)}}
+
+    def _chunk(args, finish=None):
+        call = types.SimpleNamespace(index=0, function=types.SimpleNamespace(arguments=args))
+        return _choice_chunk(_bare_delta(tool_calls=[call]), finish)
+
+    # one fragment boundary falls inside each escape
+    async def _source():
+        yield _chunk('{"to": "\\u00')
+        yield _chunk("3cLOCATION_1\\u003")
+        yield _chunk('e", "urgent": true}', finish="stop")
+
+    out = ""
+    async for chunk in gr.async_post_call_streaming_iterator_hook(None, _source(), data):
+        for choice in chunk.choices:
+            for tc in choice.delta.tool_calls or []:
+                if tc.function and tc.function.arguments:
+                    out += tc.function.arguments
+
+    assert json.loads(out) == {"to": _SPECIALS_ORIGINAL, "urgent": True}

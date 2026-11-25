@@ -975,3 +975,45 @@ async def test_text_completion_unparsable_choice_is_forwarded_not_swallowed():
 
     assert payloads[0]["choices"] == ["not-an-object"]
     assert _collect_text(events) == "hello Marie Dupont"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("carrier", ["tool_calls", "function_call"])
+async def test_streamed_arguments_restore_a_json_escaped_placeholder(carrier):
+    # Go's JSON encoder writes < and > as \u003c and \u003e, so Ollama's
+    # OpenAI-compatible route streamed the placeholder that way: it was never
+    # recognised and the agent's tool ran on "<LOCATION_1>".
+    mapping = PIIMapping()
+    mapping.add(_SPECIALS_ORIGINAL, "<LOCATION_1>", "LOCATION")
+    cfg = DeanonymizationConfig(enabled=True, fuzzy_matching=False)
+
+    def delta(arguments: str) -> dict:
+        if carrier == "function_call":
+            return {"function_call": {"arguments": arguments}}
+        return {"tool_calls": [{"index": 0, "function": {"arguments": arguments}}]}
+
+    # one fragment boundary falls inside each escape
+    fragments = ['{"to": "\\u00', "3cLOCATION_1\\u003", 'e", "urgent": true}']
+    chunks = [*[FakeDeltaChunk(delta(f)) for f in fragments], FakeChunk("", finish_reason="stop")]
+
+    events = [ev async for ev in StreamingHandler.stream_response(_stream(chunks), mapping, cfg)]
+    args = (
+        _collect_function_call_args(events)
+        if carrier == "function_call"
+        else _collect_tool_args(events)[0]
+    )
+
+    assert json.loads(args) == {"to": _SPECIALS_ORIGINAL, "urgent": True}
+
+
+@pytest.mark.asyncio
+async def test_streamed_text_is_never_read_as_json_source():
+    # In assistant text a backslash-u is six characters the model wrote.
+    mapping = PIIMapping()
+    mapping.add("Marie Dupont", "<PERSON_1>", "PERSON")
+    cfg = DeanonymizationConfig(enabled=True, fuzzy_matching=False)
+    chunks = [FakeChunk("Go writes \\u003cPERSON_1\\u003e for <PERSON_1>"), FakeChunk("", "stop")]
+
+    events = [ev async for ev in StreamingHandler.stream_response(_stream(chunks), mapping, cfg)]
+
+    assert _collect_content(events) == "Go writes \\u003cPERSON_1\\u003e for Marie Dupont"

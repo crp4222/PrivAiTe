@@ -134,14 +134,22 @@ gate) is NOT automatically true here. Check both.
   the protocol's `skip_restore_types` (thinking, encrypted reasoning/compaction),
   and an `arguments` string is restored on its PARSED tree and re-encoded, never
   by plain substitution (splicing a raw quote/backslash/newline back into a JSON
-  string literal breaks the client's `json.loads`).
+  string literal breaks the client's `json.loads`). The parse comes first, never
+  after a search for the placeholder in the raw string: a Go encoder (Ollama's
+  OpenAI-compatible routes) writes it `\u003cPERSON_1\u003e`, which only the
+  parsed value shows. That shortcut left every tool call of such a session on
+  the placeholder.
 - **A separate SSE restorer** lives here too (`_SSERestorer`), driven by the
   declarative event plans in `gateway/protocols.py`: one `StreamingDeAnonymizer`
   per text channel so a placeholder split across two events still restores, a
   flush at channel end and at `[DONE]` so held-back text is never dropped, and
   `json_escaped_mapping` on JSON-fragment channels (streamed tool arguments) so
   the spliced original stays a valid piece of the JSON string literal it lands
-  in. Upstream framing (event names, comments, `[DONE]`) is preserved verbatim.
+  in. A buffer built on that mapping (`StreamingDeAnonymizer`, shared with the
+  core streaming handler and the LiteLLM guardrail) matches a fake through its
+  optional JSON escapes and relays what it does not restore in the provider's
+  own spelling; a text channel never reads an escape. Upstream framing (event
+  names, comments, `[DONE]`) is preserved verbatim.
 - **Relay (`gateway/relay.py`)**: `accept-encoding` is never forwarded (the
   proxy must be able to decode what comes back), duplicate header names are
   relayed verbatim as a list of pairs, an upstream timeout maps to 504 and a
