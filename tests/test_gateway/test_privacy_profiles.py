@@ -594,6 +594,37 @@ def test_the_share_of_a_caller_is_half_the_pool_unless_configured(monkeypatch):
     assert share(max_concurrent_requests_per_caller=3) == (3, 12)
 
 
+async def test_security_events_are_written_whatever_the_log_level(monkeypatch):
+    import logging
+
+    from privaite.utils.logging import setup_logging
+
+    monkeypatch.setenv("PRIVAITE_GATEWAY_KEYS", KEY)
+    app, _ = make_gateway_app(auth_enabled=True, gateway_options={"mode": "enterprise"})
+    root = logging.getLogger("privaite")
+    saved = root.level, root.handlers[:]
+    seen: list[tuple[str, str]] = []
+
+    class Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen.append((record.name, record.getMessage()))
+
+    try:
+        setup_logging("error")
+        root.addHandler(Collect())
+        logging.getLogger("privaite.gateway.relay").info("a diagnostic")
+        async with client(app) as c:
+            assert (await c.post("/v1/responses", json={})).status_code == 401
+            resp = await c.post("/v1/responses", json={}, headers={"x-privaite-key": KEY})
+            assert resp.status_code == 200
+    finally:
+        root.setLevel(saved[0])
+        root.handlers[:] = saved[1]
+    assert [name for name, _ in seen] == ["privaite.gateway.access", "privaite.gateway.audit"]
+    assert seen[0][1] == "gateway authentication rejected"
+    assert seen[1][1].startswith("gateway route=/v1/responses status=200 elapsed_ms=")
+
+
 def test_safe_bind_override_and_socket_permissions(tmp_path):
     from privaite.gateway.network import check_listener, check_socket
 
