@@ -29,9 +29,13 @@ class AuthMiddleware(BaseHTTPMiddleware):
             request.state.gateway_relay = True
             if config.gateway.mode == "enterprise":
                 keys = request.headers.getlist(KEY_HEADER)
-                identity = private_digest(b"gateway", keys[0].encode()) if len(keys) == 1 else None
                 registry = request.app.state.gateway_keys
-                if identity not in registry:
+                principal = (
+                    registry.get(private_digest(b"gateway", keys[0].encode()))
+                    if len(keys) == 1
+                    else None
+                )
+                if principal is None:
                     logger.info("gateway authentication rejected")
                     return JSONResponse(
                         {"error": {"message": "Invalid gateway credential", "type": "auth_error"}},
@@ -55,8 +59,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
                                 },
                                 status_code=401,
                             )
-                request.state.tenant_id = identity
-                request.state.gateway_tenant = registry[identity]
+                request.state.tenant_id = principal.identity
+                request.state.gateway_tenant = principal.tenant
             elif config.pii.detection_cache.enabled or config.gateway.code_privacy:
                 bearer = request.headers.getlist("authorization")
                 keys = request.headers.getlist("x-api-key")

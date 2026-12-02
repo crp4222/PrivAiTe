@@ -246,6 +246,34 @@ async def test_tenant_policy_quota_and_detector_errors(monkeypatch):
     assert resp.status_code == 500 and MAIL not in resp.text and up.request is None
 
 
+def test_a_named_account_is_one_caller_whichever_key_presents_it(monkeypatch):
+    from privaite.config.schema import GatewayConfig
+    from privaite.gateway.access import gateway_keys
+    from privaite.pii.cache_scope import private_digest
+
+    gateway = GatewayConfig(
+        enabled=True, mode="enterprise", tenants={"support": {"key_env": "SUPPORT_KEY"}}
+    )
+    monkeypatch.setenv("PRIVAITE_GATEWAY_KEYS", "plain")
+
+    def principals(secret):
+        monkeypatch.setenv("SUPPORT_KEY", secret)
+        registry = gateway_keys(gateway)
+        return (
+            registry[private_digest(b"gateway", secret.encode())],
+            registry[private_digest(b"gateway", b"plain")],
+        )
+
+    first, plain = principals("first")
+    second, _ = principals("second")
+    # The cache partition, the quota and the statistics follow the account,
+    # not the secret: replacing its key does not make it a new caller.
+    assert first.identity == second.identity and first.tenant is gateway.tenants["support"]
+    # An unnamed key has nothing else to be known by.
+    assert plain.identity == private_digest(b"gateway", b"plain") and plain.tenant is None
+    assert plain.identity != first.identity
+
+
 @pytest.mark.parametrize(
     "changes",
     [
