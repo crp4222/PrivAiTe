@@ -72,6 +72,8 @@ These options are available on the development branch. Select `gateway.mode` in 
 
 Set `PRIVAITE_GATEWAY_KEYS` to comma-separated local keys, one per account. Send the key in `X-PrivAiTe-Key`. Both this header and the optional `X-PrivAiTe-Session` stay at the gateway, including on the model-catalog relay. A valid core bearer still selects the local catalog. A front end can authenticate its caller with mTLS and inject the corresponding local key. It must replace any client-supplied copy. For direct TLS set `server.tls_certfile`, `server.tls_keyfile` and optionally `server.tls_client_ca` to require a trusted client certificate as well as the key. A Unix-socket listener is selected with `server.uds`.
 
+In the Docker image, personal mode listens on loopback only, so a published port does not reach it: run the container with host networking, or use enterprise mode with TLS. The image's health check probes `/ready` on port 8400 over HTTP, then over HTTPS without verifying the certificate, since it only reads a status on its own loopback. A listener that requires a client certificate (`server.tls_client_ca`), a Unix socket or another port needs its own health command (`--health-cmd`, or `healthcheck` in Compose).
+
 ```yaml
 gateway:
   enabled: true

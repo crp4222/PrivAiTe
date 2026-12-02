@@ -46,7 +46,7 @@ On the way back, the original values are restored in `message.content`, the reas
 
 `/health` is liveness only: a static `{"status": "ok"}` that reads no state, so
 it answers `ok` even when nothing works. Probe `/ready` instead (the Docker
-image's `HEALTHCHECK` does):
+image's `HEALTHCHECK` does, over HTTP and then HTTPS):
 
 ```json
 {"ready": true, "checks": {"providers_configured": true, "pii_engine_ready": true},
