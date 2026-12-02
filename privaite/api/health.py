@@ -66,9 +66,18 @@ async def stats(request: Request) -> dict:
     if tracker is None:
         return {"enabled": False}
 
+    # Enterprise mode puts several callers behind one process: a key reads the
+    # counters recorded for itself, never the activity of another account.
+    own = None
+    if request.app.state.config.gateway.mode == "enterprise":
+        caller = getattr(request.state, "tenant_id", None)
+        own = tracker._key(caller.hex()) if caller is not None else ""
+
     sessions = {}
     with tracker._lock:
         for sid, s in tracker._sessions.items():
+            if own is not None and sid != own:
+                continue
             label = sid[:16] + "..." if len(sid) > 16 else sid
             sessions[label] = {
                 "requests": s.request_count,

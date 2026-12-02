@@ -246,6 +246,48 @@ async def test_tenant_policy_quota_and_detector_errors(monkeypatch):
     assert resp.status_code == 500 and MAIL not in resp.text and up.request is None
 
 
+async def test_stats_show_an_enterprise_caller_only_its_own_counters(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("PRIVAITE_GATEWAY_KEYS", "a")
+    monkeypatch.setenv("PRIVAITE_API_KEYS", "first,second")
+    app, _ = make_gateway_app(auth_enabled=True, gateway_options={"mode": "enterprise"})
+    app.state.provider_router = SimpleNamespace(
+        has_model=lambda _: True, completion=AsyncMock(return_value={"choices": []})
+    )
+    chat = {"model": "test", "messages": [{"role": "user", "content": MAIL}]}
+
+    async def sessions(c, key):
+        resp = await c.get("/stats", headers={"authorization": f"Bearer {key}"})
+        assert resp.status_code == 200
+        return list(resp.json()["sessions"].values())
+
+    async with client(app) as c:
+        resp = await c.post("/v1/responses", json={"input": MAIL}, headers={"x-privaite-key": "a"})
+        assert resp.status_code == 200
+        resp = await c.post(
+            "/v1/chat/completions", json=chat, headers={"authorization": "Bearer first"}
+        )
+        assert resp.status_code == 200
+        # Two callers were counted, and each core key reads its own line only:
+        # neither the account behind the gateway key nor the other core key.
+        assert len(app.state.pii_tracker._sessions) == 2
+        assert await sessions(c, "first") == [
+            {"requests": 1, "total_pii": 1, "by_type": {"EMAIL_ADDRESS": 1}}
+        ]
+        assert await sessions(c, "second") == []
+
+    # Outside enterprise mode nothing tells the callers apart: one operator,
+    # one view, as before.
+    app, _ = make_gateway_app()
+    async with client(app) as c:
+        for token in ("one", "two"):
+            await c.post(
+                "/v1/responses", json={"input": MAIL}, headers={"authorization": f"Bearer {token}"}
+            )
+        assert len((await c.get("/stats")).json()["sessions"]) == 2
+
+
 def test_a_named_account_is_one_caller_whichever_key_presents_it(monkeypatch):
     from privaite.config.schema import GatewayConfig
     from privaite.gateway.access import gateway_keys
