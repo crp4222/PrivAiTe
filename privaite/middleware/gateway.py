@@ -13,7 +13,7 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from privaite.config.schema import PrivAiTeConfig
+from privaite.config.schema import GatewayTenantConfig, PrivAiTeConfig
 from privaite.gateway.access import session_identity
 from privaite.gateway.code_privacy import current_code_policy
 from privaite.pii.cache_scope import cache_namespace, private_digest, segment_namespace
@@ -26,6 +26,7 @@ class GatewayAdmissionMiddleware:
         self.app = app
         self.config = config
         self.active = 0
+        self.held: dict[bytes, int] = {}
         # Only configured identities enter this table. Personal mode has a
         # single local quota. Arbitrary session IDs never allocate buckets.
         self.recent: dict[bytes, deque[float]] = {}
@@ -47,6 +48,9 @@ class GatewayAdmissionMiddleware:
             in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings")
         )
         identity = state.get("tenant_id")
+        # The pool is shared, so each enterprise caller holds a bounded part of
+        # it. Personal mode is one installation: the pool is its own.
+        holder = identity if secure and gateway.mode == "enterprise" else None
         if secure:
             query = scope.get("query_string", b"")
             if query and not re.fullmatch(
@@ -66,7 +70,11 @@ class GatewayAdmissionMiddleware:
                 return
             bucket = identity if gateway.mode == "enterprise" else b"local"
             limit = (tenant.requests_per_minute if tenant else None) or gateway.requests_per_minute
-            if self.active >= gateway.max_concurrent_requests or not self._admit(bucket, limit):
+            if (
+                self.active >= gateway.max_concurrent_requests
+                or (holder is not None and self.held.get(holder, 0) >= self._share(tenant))
+                or not self._admit(bucket, limit)
+            ):
                 logger.info("gateway admission limit reached (429)")
                 response = JSONResponse(
                     {
@@ -117,9 +125,15 @@ class GatewayAdmissionMiddleware:
 
         if secure:
             self.active += 1
+        if holder is not None:
+            self.held[holder] = self.held.get(holder, 0) + 1
         try:
             await self.app(scope, receive, audit_send if secure else send)
         finally:
+            if holder is not None:
+                self.held[holder] -= 1
+                if not self.held[holder]:
+                    del self.held[holder]
             if secure:
                 self.active -= 1
                 logger.info(
@@ -134,6 +148,14 @@ class GatewayAdmissionMiddleware:
                 segment_namespace.reset(segments)
             if code_context is not None:
                 current_code_policy.reset(code_context)
+
+    def _share(self, tenant: GatewayTenantConfig | None) -> int:
+        gateway = self.config.gateway
+        return (
+            (tenant.max_concurrent_requests if tenant else None)
+            or gateway.max_concurrent_requests_per_caller
+            or max(1, gateway.max_concurrent_requests // 2)
+        )
 
     def _admit(self, identity: bytes, limit: int) -> bool:
         now = time.monotonic()

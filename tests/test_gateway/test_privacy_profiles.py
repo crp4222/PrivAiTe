@@ -522,6 +522,78 @@ async def test_concurrent_stream_occupies_slot_until_cancellation():
         assert (await c.post("/v1/responses", json={})).status_code == 200
 
 
+async def test_one_enterprise_caller_cannot_hold_every_slot(monkeypatch):
+    import contextlib
+
+    monkeypatch.setenv("PRIVAITE_GATEWAY_KEYS", "a,b")
+    app, _ = make_gateway_app(
+        auth_enabled=True, gateway_options={"mode": "enterprise", "max_concurrent_requests": 2}
+    )
+    entered = asyncio.Event()
+    closed = asyncio.Event()
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            entered.set()
+            await asyncio.Event().wait()
+            yield b""
+
+        async def aclose(self):
+            closed.set()
+
+    await app.state.gateway_client.aclose()
+
+    def upstream(req):
+        if not entered.is_set():
+            return httpx.Response(200, stream=Stream())
+        return httpx.Response(200, json={"ok": True})
+
+    app.state.gateway_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+
+    async def send(c, key, **body):
+        return await c.post("/v1/responses", json=body, headers={"x-privaite-key": key})
+
+    async with client(app) as c:
+        pending = asyncio.create_task(send(c, "a", input="hello", stream=True))
+        await asyncio.wait_for(entered.wait(), 3)
+        try:
+            # One slot of the two is still free, and it is not for the caller
+            # that already holds its half of the pool.
+            assert (await send(c, "a")).status_code == 429
+            assert (await send(c, "b")).status_code == 200
+        finally:
+            pending.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pending
+        await asyncio.wait_for(closed.wait(), 3)
+        assert (await send(c, "a")).status_code == 200
+        assert app.state.config.gateway.max_concurrent_requests_per_caller is None
+
+
+def test_the_share_of_a_caller_is_half_the_pool_unless_configured(monkeypatch):
+    from privaite.middleware.gateway import GatewayAdmissionMiddleware
+
+    monkeypatch.setenv("PRIVAITE_GATEWAY_KEYS", "a")
+    monkeypatch.setenv("WIDE", "w")
+
+    def share(**gateway):
+        app, _ = make_gateway_app(
+            auth_enabled=True,
+            gateway_options={
+                "mode": "enterprise",
+                "tenants": {"wide": {"key_env": "WIDE", "max_concurrent_requests": 12}},
+                **gateway,
+            },
+        )
+        config = app.state.config
+        admission = GatewayAdmissionMiddleware(app, config)
+        return admission._share(None), admission._share(config.gateway.tenants["wide"])
+
+    assert share() == (8, 12)
+    assert share(max_concurrent_requests=1) == (1, 12)
+    assert share(max_concurrent_requests_per_caller=3) == (3, 12)
+
+
 def test_safe_bind_override_and_socket_permissions(tmp_path):
     from privaite.gateway.network import check_listener, check_socket
 

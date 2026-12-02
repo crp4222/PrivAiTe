@@ -602,6 +602,7 @@ class GatewayTenantConfig(StrictModel):
     key_env: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     content_policy: GatewayContentPolicy | None = None
     requests_per_minute: int | None = Field(default=None, ge=1)
+    max_concurrent_requests: int | None = Field(default=None, ge=1)
 
 
 class ToolPathRule(StrictModel):
@@ -618,6 +619,9 @@ class GatewayConfig(StrictModel):
     mode: Literal["legacy", "personal", "enterprise"] = "legacy"
     content_policy: GatewayContentPolicy = Field(default_factory=GatewayContentPolicy)
     max_concurrent_requests: int = Field(default=16, ge=1)
+    # Slots one enterprise caller may hold at once. Unset: half the pool, so a
+    # single caller can never keep every other one out.
+    max_concurrent_requests_per_caller: int | None = Field(default=None, ge=1)
     requests_per_minute: int = Field(default=120, ge=1)
     # Longest silence accepted from the provider before the relay gives up
     # (504). Unset: 600 in the secure profiles, where a stalled upstream would
