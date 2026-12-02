@@ -19,6 +19,38 @@ class ToolPolicyError(ValueError):
         super().__init__("Gateway withheld an unverified tool response.")
 
 
+# Responses events that carry text or a status, never an action: a reasoning
+# model emits the summary ones on every turn, and a provider error arrives as
+# one. Only function-call events are held back and verified. An item of any
+# other tool type is refused when it is announced (ToolBoundary.item), so the
+# events of an unsupported tool stay outside this list on purpose.
+_RESPONSES_PASSIVE = frozenset(
+    {
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.output_text.annotation.added",
+        "response.content_part.added",
+        "response.content_part.done",
+        "response.refusal.delta",
+        "response.refusal.done",
+        "response.reasoning_summary_part.added",
+        "response.reasoning_summary_part.done",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_summary_text.done",
+        "response.reasoning_text.delta",
+        "response.reasoning_text.done",
+        # Not in the public API: the ChatGPT backend Codex talks to sends its
+        # moderation metadata this way on every stream of a real session.
+        "response.metadata",
+        "error",
+    }
+)
+_RESPONSES_OPENING = ("response.created", "response.queued", "response.in_progress")
+# A turn that stops early still ends the stream: nothing may follow it, and a
+# call left open at that point was never verified.
+_RESPONSES_STOPPED = ("response.incomplete", "response.failed")
+
+
 def _unique(pairs: list[tuple[str, Any]]) -> dict:
     obj = dict(pairs)
     if len(obj) != len(pairs):
@@ -145,7 +177,7 @@ class ToolBoundary:
                 self._anthropic_event(event, pending, ended)
             else:
                 self._responses_event(event, pending, ended)
-            if kind in ("message_stop", "response.completed"):
+            if kind in ("message_stop", "response.completed", *_RESPONSES_STOPPED):
                 if pending:
                     raise ToolPolicyError()
                 terminal = True
@@ -201,21 +233,29 @@ class ToolBoundary:
             if idx in pending:
                 self._finish(pending.pop(idx))
             ended.add(idx)
-        elif kind not in ("message_delta", "message_stop", "ping"):
+        elif kind not in ("message_delta", "message_stop", "ping", "error"):
             raise ToolPolicyError()
 
     def _responses_event(self, event: dict, pending: dict, ended: set) -> None:
         kind = event["type"]
-        if kind in ("response.created", "response.in_progress", "response.completed"):
+        if kind in ("response.completed", *_RESPONSES_OPENING, *_RESPONSES_STOPPED):
             self.document(event["response"])
             actions = {
                 item["id"]: (item["name"], item["arguments"], item.get("call_id"))
                 for item in event["response"]["output"]
                 if item["type"] == "function_call"
             }
-            if actions != (self.completed if kind == "response.completed" else {}):
+            if kind == "response.completed":
+                agreed = actions == self.completed
+            elif kind in _RESPONSES_STOPPED:
+                # The calls it lists are the ones this stream verified, though
+                # not always all of them: a failed turn comes back empty.
+                agreed = all(self.completed.get(key) == call for key, call in actions.items())
+            else:
+                agreed = not actions
+            if not agreed:
                 raise ToolPolicyError()
-            if kind == "response.completed" and any(
+            if kind not in _RESPONSES_OPENING and any(
                 self.output_ids.get(index) != item["id"]
                 for index, item in enumerate(event["response"]["output"])
                 if item["type"] == "function_call"
@@ -266,14 +306,7 @@ class ToolBoundary:
                     raise ToolPolicyError()
                 ended.add(item["id"])
                 self.completed[item["id"]] = (item["name"], item["arguments"], call.call_id)
-        elif kind not in (
-            "response.output_text.delta",
-            "response.output_text.done",
-            "response.content_part.added",
-            "response.content_part.done",
-            "response.refusal.delta",
-            "response.refusal.done",
-        ):
+        elif kind not in _RESPONSES_PASSIVE:
             raise ToolPolicyError()
 
     def _pending_call(self, event: dict, identifier: str, pending: dict) -> _Call:

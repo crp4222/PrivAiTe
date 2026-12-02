@@ -74,8 +74,9 @@ class CodePrivacy:
 
     @staticmethod
     def _snippets(text: str) -> Iterator[tuple[str, int, str]]:
-        from privaite.pii.engine import UnsupportedContentError
-
+        """The complete fences of a text. One that is never closed (a reply cut
+        off inside its code block) is not a snippet: it is scrubbed as the plain
+        text it is, and it stays in the history every later turn resends."""
         fence = language = ""
         offset = start = 0
         lines: list[str] = []
@@ -93,8 +94,6 @@ class CodePrivacy:
             else:
                 lines.append(line)
             offset += len(line)
-        if fence:
-            raise UnsupportedContentError("Gateway declined an incomplete code block.")
 
     def _tree(self, language: str, code: str):
         from tree_sitter import Parser
@@ -141,7 +140,13 @@ class CodePrivacy:
         return result
 
     def check_syntax(self, before: str, after: str) -> None:
-        if "```" not in before and "~~~" not in before:
+        """Refuse a substitution that changed the shape of a fenced snippet.
+
+        Only a snippet a value was replaced in is parsed. Agent CLIs resend
+        their whole history, so a block the scrub left alone must never be a
+        reason to refuse: one pasted fragment or one pseudo-code block would
+        reject every later turn of the session."""
+        if before == after or ("```" not in before and "~~~" not in before):
             return
         from itertools import zip_longest
 
@@ -155,10 +160,11 @@ class CodePrivacy:
                 stack.extend(reversed(node.children))
 
         for a, b in zip_longest(self._snippets(before), self._snippets(after)):
-            if (
-                a is None
-                or b is None
-                or a[0] != b[0]
-                or any(left != right for left, right in zip_longest(signature(a), signature(b)))
-            ):
+            # A fence that appeared or vanished is a substitution over the
+            # fence line itself, refused like any other change of shape.
+            if a is None or b is None or a[0] != b[0]:
+                raise UnsupportedContentError("Gateway declined a syntax-changing substitution.")
+            if a[2] == b[2]:
+                continue
+            if any(left != right for left, right in zip_longest(signature(a), signature(b))):
                 raise UnsupportedContentError("Gateway declined a syntax-changing substitution.")

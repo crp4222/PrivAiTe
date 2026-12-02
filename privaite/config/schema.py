@@ -619,6 +619,10 @@ class GatewayConfig(StrictModel):
     content_policy: GatewayContentPolicy = Field(default_factory=GatewayContentPolicy)
     max_concurrent_requests: int = Field(default=16, ge=1)
     requests_per_minute: int = Field(default=120, ge=1)
+    # Longest silence accepted from the provider before the relay gives up
+    # (504). Unset: 600 in the secure profiles, where a stalled upstream would
+    # otherwise hold a concurrency slot forever, and no limit in legacy mode.
+    upstream_read_timeout_seconds: int | None = Field(default=None, ge=1)
     tenants: dict[str, GatewayTenantConfig] = Field(default_factory=dict)
     code_privacy: bool = False
     tool_paths: dict[str, ToolPathRule] = Field(default_factory=dict)

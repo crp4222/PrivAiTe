@@ -90,8 +90,18 @@ class GatewayAdmissionMiddleware:
             scope_mode = self.config.pii.detection_cache.scope
             if scope_mode != "tenant":
                 session = session_identity(Headers(scope=scope), gateway.mode != "legacy")
+            principal = identity
+            if (
+                principal is None
+                and not self.config.auth.enabled
+                and not state.get("gateway_relay")
+            ):
+                # With auth off the core endpoints have no caller to tell
+                # apart: the operator declared one trust boundary, and a fresh
+                # partition per request would mean a cache that never hits.
+                principal = b"core"
             tenant_partition = private_digest(
-                identity or os.urandom(32), policy.model_dump_json().encode()
+                principal or os.urandom(32), policy.model_dump_json().encode()
             )
             if scope_mode == "segments":
                 segments = segment_namespace.set(private_digest(tenant_partition, b"immutable"))

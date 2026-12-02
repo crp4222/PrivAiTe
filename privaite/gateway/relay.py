@@ -25,6 +25,13 @@ logger = logging.getLogger("privaite.gateway.relay")
 # writes are bounded.
 UPSTREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0)
 
+# The secure profiles count a request against max_concurrent_requests until its
+# body is fully read, so a provider that goes silent forever would hold a slot
+# forever. The bound is how long the CLIs themselves wait (Claude Code gives a
+# request 600 s, Codex gives a silent stream 300 s): a model reasoning at high
+# effort sends nothing for minutes, and a shorter bound cut those turns off.
+SECURE_READ_TIMEOUT = 600.0
+
 # Never forwarded upstream, even if an operator lists them. httpx derives the
 # connection and payload ones from the request it actually sends. accept-encoding
 # is dropped for a different reason: the gateway must READ the response to
@@ -65,12 +72,22 @@ class _NoCookies(DefaultCookiePolicy):
         return False
 
 
-def create_gateway_client(*, secure: bool = False) -> httpx.AsyncClient:
+def create_gateway_client(
+    *, secure: bool = False, read_timeout: float | None = None
+) -> httpx.AsyncClient:
+    """`read_timeout` is `gateway.upstream_read_timeout_seconds`: the longest
+    silence accepted from the provider. Unset, a secure profile uses
+    SECURE_READ_TIMEOUT and legacy mode waits without limit."""
+    if read_timeout is None and secure:
+        read_timeout = SECURE_READ_TIMEOUT
     # A shared relay must never remember one caller's upstream Set-Cookie.
     return httpx.AsyncClient(
-        timeout=httpx.Timeout(connect=10, read=120, write=60, pool=10)
-        if secure
-        else UPSTREAM_TIMEOUT,
+        timeout=httpx.Timeout(
+            connect=UPSTREAM_TIMEOUT.connect,
+            read=read_timeout,
+            write=UPSTREAM_TIMEOUT.write,
+            pool=UPSTREAM_TIMEOUT.pool,
+        ),
         follow_redirects=False,
         trust_env=not secure,
         cookies=CookieJar(policy=_NoCookies()),

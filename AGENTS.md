@@ -167,9 +167,15 @@ gate) is NOT automatically true here. Check both.
 - **Development profiles** in `docs/gateway.md`: enterprise authenticates the local
   header before reading the body. Both local headers must stay off the upstream
   request. Strict adapters reject unknown protocol shapes and preserve the
-  configured decision for signed content. Cache hits require the same credential
-  and policy. Session and tool-result scopes share bounded span metadata only.
-  Guarded tool responses are withheld until each path is verified, including SSE.
+  configured decision for signed content. The strict chat map (`_CHAT` in
+  `gateway/chat_policy.py`) covers every `CHAT_PARAMS` key, or a documented
+  parameter is refused as unknown. Cache hits require the same credential
+  and policy (with core auth off, the core endpoints are one partition; a native
+  request without a credential never shares one). Session and tool-result scopes
+  share bounded span metadata only. Guarded tool responses are withheld until
+  each path is verified, including SSE: only events that carry no action pass
+  unverified. `code_privacy` parses only a fence a value was replaced in, since
+  the history is resent every turn and an untouched block must never reject it.
 
 ## Streaming handler (`privaite/streaming/handler.py`)
 

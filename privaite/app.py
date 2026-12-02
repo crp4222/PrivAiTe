@@ -28,7 +28,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if config.gateway.enabled:
         from privaite.gateway.relay import create_gateway_client
 
-        app.state.gateway_client = create_gateway_client(secure=config.gateway.mode != "legacy")
+        app.state.gateway_client = create_gateway_client(
+            secure=config.gateway.mode != "legacy",
+            read_timeout=config.gateway.upstream_read_timeout_seconds,
+        )
         logger.info("Gateway mode enabled")
 
     if config.auth.enabled and not get_api_keys():

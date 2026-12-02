@@ -490,3 +490,271 @@ def test_cache_respects_total_span_budget():
     assert not c.peek(b"c")
     c.clear()
     assert c._spans == 0
+
+
+async def test_secure_relay_waits_as_long_as_the_clis_do():
+    from privaite.gateway.relay import SECURE_READ_TIMEOUT, UPSTREAM_TIMEOUT, create_gateway_client
+
+    # Claude Code gives a request 600 s and Codex a silent stream 300 s: a
+    # shorter bound here cut off turns the client was still waiting for.
+    assert SECURE_READ_TIMEOUT == 600
+    for options, expected in (
+        ({}, None),
+        ({"secure": True}, SECURE_READ_TIMEOUT),
+        ({"secure": True, "read_timeout": 900}, 900),
+        ({"read_timeout": 30}, 30),
+    ):
+        async with create_gateway_client(**options) as c:
+            assert c.timeout.read == expected
+            assert (c.timeout.connect, c.timeout.write, c.timeout.pool) == (
+                UPSTREAM_TIMEOUT.connect,
+                UPSTREAM_TIMEOUT.write,
+                UPSTREAM_TIMEOUT.pool,
+            )
+
+
+async def test_configured_read_timeout_reaches_the_relay_client():
+    from privaite.app import create_app, lifespan
+
+    base = {"gateway": {"enabled": True}, "pii": {"enabled": False}}
+    for seconds, expected in ((None, None), (45, 45)):
+        base["gateway"]["upstream_read_timeout_seconds"] = seconds
+        app = create_app(PrivAiTeConfig.model_validate(base))
+        async with lifespan(app):
+            assert app.state.gateway_client.timeout.read == expected
+    with pytest.raises(ValidationError):
+        PrivAiTeConfig.model_validate({"gateway": {"upstream_read_timeout_seconds": 0}})
+
+
+def _chat_app(policy, **options):
+    from unittest.mock import AsyncMock
+
+    app, _ = make_gateway_app(gateway_options={"content_policy": policy}, **options)
+    app.state.provider_router = SimpleNamespace(
+        has_model=lambda _: True, completion=AsyncMock(return_value={"choices": []})
+    )
+    return app, app.state.provider_router.completion
+
+
+def test_strict_chat_map_covers_every_forwarded_parameter():
+    from privaite.api.pipeline import CHAT_PARAMS
+    from privaite.gateway.chat_policy import _CHAT
+
+    # A parameter the endpoint forwards and the strict map does not know is
+    # refused as an unrecognized field: `thinking` was.
+    assert set(_CHAT) == CHAT_PARAMS
+
+
+async def test_strict_chat_accepts_thinking_and_checks_its_shape():
+    app, completion = _chat_app(STRICT)
+    body = {"model": "test", "messages": [{"role": "user", "content": "hello"}]}
+    thinking = {"type": "enabled", "budget_tokens": 1024}
+    async with client(app) as c:
+        resp = await c.post("/v1/chat/completions", json={**body, "thinking": thinking})
+        assert resp.status_code == 200 and completion.await_args.kwargs["thinking"] == thinking
+        resp = await c.post(
+            "/v1/chat/completions", json={**body, "thinking": {**thinking, "note": MAIL}}
+        )
+        assert resp.status_code == 400 and MAIL not in resp.text
+    assert completion.await_count == 1
+
+
+async def test_strict_chat_keeps_the_operator_passthrough():
+    import json
+
+    call = {
+        "type": "function",
+        "id": "call",
+        "function": {"name": "read", "arguments": json.dumps({"x": MAIL})},
+    }
+    messages = [
+        {"role": "system", "content": MAIL},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "assistant", "content": None, "function_call": call["function"]},
+        {"role": "user", "content": MAIL},
+    ]
+    app, completion = _chat_app(
+        {"unknown_fields": "reject"},
+        pii_options={"passthrough": {"system_messages": True, "tool_calls": True}},
+        block_entities=["PERSON"],
+    )
+    async with client(app) as c:
+        resp = await c.post("/v1/chat/completions", json={"model": "test", "messages": messages})
+        assert resp.status_code == 200
+        sent = completion.await_args.kwargs["messages"]
+        # What pii.passthrough names goes out as it came, the rest is scrubbed.
+        assert sent[:3] == messages[:3] and sent[3]["content"] == "<EMAIL_ADDRESS_1>"
+        # Verbatim is not unchecked: strict shapes and the block gate still apply.
+        for index, change in (
+            (0, {"unknown": "x"}),
+            (0, {"content": NAME}),
+            (1, {"tool_calls": [{**call, "unknown": "x"}]}),
+            (1, {"tool_calls": [{**call, "function": {"name": "read", "arguments": "{"}}]}),
+            (2, {"function_call": {"name": "read", "arguments": json.dumps({"x": NAME})}}),
+        ):
+            changed = [dict(m) for m in messages]
+            changed[index].update(change)
+            resp = await c.post("/v1/chat/completions", json={"model": "test", "messages": changed})
+            assert resp.status_code == 400 and NAME not in resp.text
+    assert completion.await_count == 1
+
+
+async def test_cache_partition_without_a_credential(monkeypatch):
+    monkeypatch.setenv("PRIVAITE_API_KEYS", "first,second")
+    body = {"model": "test", "messages": [{"role": "user", "content": MAIL}]}
+    cached = {"pii_options": {"detection_cache": {"enabled": True}}}
+
+    async def counts(app, path, sends, json=body):
+        async with client(app) as c:
+            for headers in sends:
+                assert (await c.post(path, json=json, headers=headers)).status_code == 200
+        cache = app.state.pii_engine._cache
+        return cache.hits, cache.misses
+
+    # Auth off: the core endpoints have one trust boundary and no caller to
+    # tell apart, so a resent history is served from the cache.
+    app, _ = _chat_app({}, gateway_enabled=False, **cached)
+    assert await counts(app, "/v1/chat/completions", [{}, {}, {}]) == (2, 1)
+    # Auth on: one partition per key.
+    app, _ = _chat_app({}, gateway_enabled=False, auth_enabled=True, **cached)
+    keys = [{"authorization": f"Bearer {key}"} for key in ("first", "second", "first")]
+    assert await counts(app, "/v1/chat/completions", keys) == (1, 2)
+    # A native route carries the caller's provider token: without one there is
+    # no principal, whatever the auth setting, and nothing is shared.
+    app, _ = make_gateway_app(**cached)
+    assert await counts(app, "/v1/responses", [{}, {}], {"input": MAIL}) == (0, 2)
+
+
+IMAGE = {"type": "image_url", "image_url": {"url": "https://example.org/a.png"}}
+AUDIO = {"id": "audio_1", "data": "QUJD", "transcript": f"call {MAIL}", "expires_at": 1700000000}
+HELLO = [{"role": "user", "content": "hello"}]
+ENCODED = "data:text/plain;base64,YmVuaWdu"
+
+
+async def _chat(app, **body):
+    async with client(app) as c:
+        return await c.post("/v1/chat/completions", json={"model": "test", **body})
+
+
+async def test_strict_chat_scrubs_parts_and_transcripts_and_keeps_the_rest():
+    app, completion = _chat_app({"unknown_fields": "reject"})
+    parts = [
+        {"type": "text", "text": f"mail {MAIL}"},
+        IMAGE,
+        f"again {MAIL}",
+        {"type": "refusal", "refusal": f"no {MAIL}"},
+    ]
+    resp = await _chat(
+        app,
+        messages=[{"role": "user", "content": parts}, {"role": "assistant", "audio": AUDIO}],
+        stream_options={"include_usage": True},
+        audio={"voice": "alloy", "format": "wav"},
+        modalities=["text", "audio"],
+    )
+    assert resp.status_code == 200
+    sent = completion.await_args.kwargs
+    assert sent["messages"][0]["content"] == [
+        {"type": "text", "text": "mail <EMAIL_ADDRESS_1>"},
+        IMAGE,
+        "again <EMAIL_ADDRESS_1>",
+        {"type": "refusal", "refusal": "no <EMAIL_ADDRESS_1>"},
+    ]
+    # The audio bytes are relayed, the transcript next to them is text.
+    assert sent["messages"][1]["audio"] == {**AUDIO, "transcript": "call <EMAIL_ADDRESS_1>"}
+    assert sent["stream_options"] == {"include_usage": True}
+    assert sent["audio"] == {"voice": "alloy", "format": "wav"}
+
+
+@pytest.mark.parametrize(
+    "policy,body",
+    [
+        ({}, {"messages": "hello"}),
+        ({}, {"messages": ["hello"]}),
+        ({}, {"messages": [{"role": "user", "content": 5}]}),
+        ({}, {"messages": [{"role": "user", "content": [{"type": "video", "url": MAIL}]}]}),
+        ({}, {"messages": [{"role": "user", "content": [{"text": MAIL}]}]}),
+        ({}, {"messages": [{"role": "assistant", "audio": MAIL}]}),
+        ({}, {"messages": HELLO, "stream_options": {"note": MAIL}}),
+        ({}, {"messages": HELLO, "audio": {"voice": "alloy", "note": MAIL}}),
+        ({"opaque_content": "reject"}, {"messages": [{"role": "user", "content": [IMAGE]}]}),
+        ({"opaque_content": "reject"}, {"messages": [{"role": "assistant", "audio": AUDIO}]}),
+        ({"opaque_content": "reject"}, {"messages": [{"role": "user", "content": ENCODED}]}),
+        ({"system": "reject"}, {"messages": [{"role": "developer", "content": "be brief"}]}),
+    ],
+)
+async def test_strict_chat_refuses_what_it_has_no_decision_for(policy, body):
+    app, completion = _chat_app({"unknown_fields": "reject", **policy})
+    resp = await _chat(app, **body)
+    assert resp.status_code == 400 and MAIL not in resp.text
+    assert completion.await_count == 0
+
+
+@pytest.mark.parametrize(
+    "policy,body",
+    [
+        # Each field that can carry a tool definition goes through the gate.
+        *[
+            ({"tool_definitions": "block_only"}, {"messages": HELLO, **field})
+            for field in (
+                {"tools": [{"type": "function", "function": {"name": "f", "description": NAME}}]},
+                {"functions": [{"name": "f", "description": NAME}]},
+                {"tool_choice": {"type": "function", "function": {"name": NAME}}},
+                {"function_call": {"name": NAME}},
+                {"response_format": {"type": "json_schema", "json_schema": {"description": NAME}}},
+            )
+        ],
+        ({"tool_definitions": "reject"}, {"messages": HELLO, "response_format": {"type": "text"}}),
+        ({"system": "reject"}, {"messages": [{"role": "system", "content": "be brief"}]}),
+        ({"system": "reject"}, {"messages": [{"role": "developer", "content": "be brief"}]}),
+        ({"opaque_content": "reject"}, {"messages": [{"role": "assistant", "audio": AUDIO}]}),
+        ({"opaque_content": "reject"}, {"messages": [{"role": "user", "content": [IMAGE]}]}),
+        (
+            {"opaque_content": "reject"},
+            {"messages": [{"role": "user", "content": [{"text": "x"}]}]},
+        ),
+        ({"opaque_content": "reject"}, {"messages": ["hello"]}),
+        # A declared Base64 payload is opaque wherever it sits in the request.
+        ({"opaque_content": "reject"}, {"messages": [{"role": "user", "content": ENCODED}]}),
+        ({"opaque_content": "reject"}, {"messages": HELLO, "prediction": {"content": ENCODED}}),
+    ],
+)
+async def test_partial_chat_policy_gates_the_request(policy, body):
+    # Without `unknown_fields: reject` the engine scrubs as usual and these
+    # checks only ever refuse: nothing here rewrites a field.
+    app, completion = _chat_app(policy, block_entities=["PERSON"])
+    resp = await _chat(app, **body)
+    assert resp.status_code == 400 and NAME not in resp.text
+    assert completion.await_count == 0
+
+
+async def test_partial_chat_policy_lets_through_what_passes_its_gates():
+    tools = [{"type": "function", "function": {"name": "f", "description": "Look up an order."}}]
+    app, completion = _chat_app(
+        {"tool_definitions": "block_only", "opaque_content": "reject"},
+        block_entities=["PERSON"],
+        pii_options={"passthrough": {"system_messages": True}},
+    )
+    messages = [
+        {"role": "system", "content": MAIL},
+        {"role": "user", "content": [{"type": "text", "text": MAIL}]},
+        {"role": "assistant", "content": "ok", "audio": {"id": "audio_1"}},
+    ]
+    resp = await _chat(app, messages=messages, tools=tools)
+    assert resp.status_code == 200
+    sent = completion.await_args.kwargs
+    # The passthrough system message is gated, never rewritten.
+    assert sent["messages"][0] == messages[0] and sent["tools"] == tools
+    assert sent["messages"][1]["content"] == [{"type": "text", "text": "<EMAIL_ADDRESS_1>"}]
+    # A blocked type in that passthrough message still stops the request.
+    resp = await _chat(app, messages=[{"role": "system", "content": NAME}])
+    assert resp.status_code == 400 and completion.await_count == 1
+
+
+@pytest.mark.parametrize("route,body", [("responses", {"input": ENCODED}), ("messages", None)])
+async def test_native_routes_refuse_the_same_encoded_text(route, body):
+    # The chat endpoint follows the rule the native routes already had.
+    app, up = make_gateway_app(gateway_options={"content_policy": {"opaque_content": "reject"}})
+    body = body or {"messages": [{"role": "user", "content": ENCODED}]}
+    async with client(app) as c:
+        resp = await c.post("/v1/" + route, json=body)
+    assert resp.status_code == 400 and up.request is None

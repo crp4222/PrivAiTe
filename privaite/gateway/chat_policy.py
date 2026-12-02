@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from privaite.config.schema import GatewayContentPolicy
-from privaite.gateway.field_policy import FieldAdapter, _deny, _kind
+from privaite.gateway.field_policy import FieldAdapter, _deny, _encoded, _kind
 from privaite.pii.engine import PIIEngine
 from privaite.pii.mapping import PIIMapping
 from privaite.pii.window_cache import inference_request
@@ -41,6 +41,7 @@ _CHAT = {
     "modalities": "ids",
     "logit_bias": "data",
     "reasoning_effort": "id",
+    "thinking": "thinking_config",
     "service_tier": "id",
     "verbosity": "id",
     "prompt_cache_retention": "id",
@@ -116,6 +117,12 @@ async def scrub_chat(engine: PIIEngine, body: dict, kwargs: dict, policy: Gatewa
     mapping = PIIMapping()
     mapping.reserve(body)
     adapter = ChatAdapter(engine, mapping, policy)
+    # What pii.passthrough keeps verbatim is still held to the strict shapes
+    # and to the block gate, like the system message of the non-strict path
+    # (check_chat_policy). Its own mapping is thrown away: nothing it read was
+    # replaced, so nothing of it belongs in the restore map or in /stats.
+    verbatim = ChatAdapter(engine, PIIMapping(), policy, gate_only=True)
+    passthrough = engine.config.passthrough
     messages = body.get("messages", [])
     if not isinstance(messages, list):
         raise _deny()
@@ -125,13 +132,30 @@ async def scrub_chat(engine: PIIEngine, body: dict, kwargs: dict, policy: Gatewa
             raise _deny()
         if message.get("role") in ("system", "developer") and policy.system == "reject":
             raise _deny("Gateway content policy declined the agent prompt.")
-        result.append(await adapter.object(message, _MESSAGE))
+        if passthrough.system_messages and message.get("role") == "system":
+            await verbatim.object(message, _MESSAGE)
+            result.append(dict(message))
+            continue
+        kept = (
+            {key: message[key] for key in ("tool_calls", "function_call") if key in message}
+            if passthrough.tool_calls
+            else {}
+        )
+        await verbatim.object(kept, _MESSAGE)
+        scrubbed = await adapter.object(
+            {key: value for key, value in message.items() if key not in kept}, _MESSAGE
+        )
+        result.append({**scrubbed, **kept})
     return result, await adapter.object(kwargs, _CHAT), mapping
 
 
 async def check_chat_policy(engine: PIIEngine, body: dict, policy: GatewayContentPolicy) -> None:
     """Additional explicit gates on a compatibility-mode core chat request."""
     adapter = ChatAdapter(engine, PIIMapping(), policy)
+    # A declared Base64 data URI is opaque wherever it sits, as in strict mode
+    # and on the native routes: the detectors cannot read what it encodes.
+    if _encoded(body):
+        adapter.opaque(body)
     for field in ("tools", "functions", "tool_choice", "function_call", "response_format"):
         if field in body:
             await adapter.tool_definition(body[field])
