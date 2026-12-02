@@ -4,6 +4,52 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Gateway access profiles, `gateway.mode`. `legacy`, the default, is the
+  gateway as it was. `personal` listens on loopback or on a Unix socket in a
+  private directory. `enterprise` gives each caller its own local key
+  (`X-PrivAiTe-Key`, from `PRIVAITE_GATEWAY_KEYS` or a named
+  `gateway.tenants` account), checked before the body is read and never sent
+  to the provider, with a rate limit, a bounded share of the concurrency pool
+  and a content policy per caller. See
+  [access profiles](docs/gateway.md#access-profiles).
+- `gateway.content_policy` decides what happens to the agent's own prompt
+  (`system`, `instructions`), tool definitions, opaque content and unknown
+  protocol fields: relay, check against the block list, pseudonymize or
+  reject. The default keeps the previous behaviour, and the Chat Completions
+  endpoint applies the same policy.
+- `gateway.code_privacy` (extra `privaite[code]`): detected identifiers in
+  fenced Python and Java get valid aliases, and a substitution that changes
+  the syntax tree is refused. `gateway.tool_paths` withholds a tool call whose
+  path is not under a configured root.
+- `server.tls_certfile`, `server.tls_keyfile`, `server.tls_client_ca` and
+  `server.uds`: direct TLS, client certificates and a Unix-socket listener.
+- `pii.detection_cache.scope` (`session`, `segments`, `tenant`) and
+  `pii.detection_cache.max_spans`. `batch_size`, 1 to 32, for the torch
+  detectors (`bert_ner`, `mlmodel`).
+- `gateway.upstream_read_timeout_seconds`: the longest silence accepted from
+  the provider. Unset, legacy mode waits without limit as before.
+- The wheel and the source archive are built twice and compared before a
+  release, and the Docker image carries an SBOM and a provenance attestation.
+
+### Changed
+- Detection cache entries are no longer shared between callers: each API key
+  has its own partition, and so does each provider credential on the gateway
+  routes. With `auth.enabled: false` the OpenAI-compatible endpoints still
+  share one. A gateway request that carries no credential no longer reuses
+  the cache. The cache also stops at 65,536 spans in total.
+- A chat request whose body is not a JSON object, or that names no `model`,
+  gets a 400.
+- The image health check tries HTTPS after HTTP, for a listener started with
+  a TLS certificate.
+
+### Fixed
+- A placeholder that a provider wrote with JSON escapes in tool-call arguments
+  (`\u003cPERSON_1\u003e`, as Go encoders do, Ollama's OpenAI-compatible
+  routes included) was not restored.
+
 ## [0.8.5] - 2026-12-06
 
 ### Changed
