@@ -830,6 +830,10 @@ reply; keep it, or extend it to more types, if you would rather they never come
 back at all. Each override takes `method` (`placeholder`, `fake_replacement`,
 `redact`, `mask`) and, for `mask`, `masking_char`.
 
+An agent CLI that edits files writes a redacted value back as `[SECRET]`: what
+that costs when a detection is wrong, and what `placeholder` costs instead, is
+in the [gateway notes](gateway.md#known-behaviors-from-live-validation).
+
 **Since 0.5.0:** when entity types overlap, `block_entities` takes
 precedence, then irreversible methods (`redact`/`mask`), then the configured
 overlap resolution. This prevents a higher-confidence EMAIL span from making
@@ -1960,6 +1964,18 @@ on the machine.
   placeholders, so it sometimes invents a plausible stand-in in its prose (a
   name, an env var name). The invention is silent: if a reply states a
   concrete value the model could not have seen, treat it as made up.
+- **A redacted value is written back as `[SECRET]`.** The shipped configs
+  redact `SECRET` for good ([entity overrides](configuration.md#entity-overrides-per-type-methods)):
+  the model reads `[SECRET]`, and when it rewrites that text it writes
+  `[SECRET]` into the file. For a real secret that is the point, the agent can
+  neither use it nor send it anywhere. For a detection that is wrong (a commit
+  hash, a digest), the file is damaged. Setting `SECRET` to `placeholder`
+  makes such an error harmless, since the value is restored in the reply and
+  in tool-call arguments. The price: a real secret is restored in tool calls
+  too, so a command the model was tricked into writing can carry it off the
+  machine. Exempt the values you know are not secrets with
+  [`pii.allow_list`](configuration.md#allowing-known-non-pii-values),
+  and keep `redact` unless those errors cost you more than that risk.
 - **Absolute file paths can be scrubbed as URLs.** A path inside tool-call
   input may be replaced by a URL placeholder, so the provider sees a mangled
   path in the echoed tool history. The local tool loop keeps working on the

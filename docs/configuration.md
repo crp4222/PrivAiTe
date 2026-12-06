@@ -232,6 +232,10 @@ reply; keep it, or extend it to more types, if you would rather they never come
 back at all. Each override takes `method` (`placeholder`, `fake_replacement`,
 `redact`, `mask`) and, for `mask`, `masking_char`.
 
+An agent CLI that edits files writes a redacted value back as `[SECRET]`: what
+that costs when a detection is wrong, and what `placeholder` costs instead, is
+in the [gateway notes](gateway.md#known-behaviors-from-live-validation).
+
 **Since 0.5.0:** when entity types overlap, `block_entities` takes
 precedence, then irreversible methods (`redact`/`mask`), then the configured
 overlap resolution. This prevents a higher-confidence EMAIL span from making
