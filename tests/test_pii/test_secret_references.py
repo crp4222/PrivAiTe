@@ -34,7 +34,14 @@ def secrets(text: str) -> list[str]:
         "DB_PASS=$DB_PASS",
         'MYSQL_PWD="${MYSQL_PWD}"',
         "DB_PASSWORD='$DB_PASSWORD'",
+        "'password' => $password,",
+        "password = $this->password;",
+        # A YAML tag before the value.
+        "password: !vault |",
+        "password: !Ref DbPassword",
         # A placeholder in documentation.
+        "api_key: YOUR_API_KEY",
+        'api_key = "your-api-key"',
         "client_secret: <your-client-secret>",
         "ADMIN_PASSWORD=<admin_password>",
         'password = "<your password>"',
@@ -100,7 +107,15 @@ def test_a_reference_in_uri_userinfo_is_not_reported(uri):
         # A literal next to a reference, or a default inside one.
         ('api_key: "${PREFIX}hunter2"', "${PREFIX}hunter2"),
         ("DB_PASS=${DB_PASS:-changeme}", "${DB_PASS:-changeme}"),
-        # Values that only look like code.
+        # Values that only look like code. The first one is a labeled password
+        # of the benchmark (Gretel finance) that 0.8.4 stopped reporting.
+        ("- Password: Ot(_sQgO!4U (field 11)", "Ot(_sQgO!4U"),
+        ("password: Pa55(w0rd", "Pa55(w0rd"),
+        ("password: $uperman1", "$uperman1"),
+        ("password: <3mylove>", "<3mylove>"),
+        ("PASSWORD=!QAZ2wsx", "!QAZ2wsx"),
+        ("api_key: your_k3y_99", "your_k3y_99"),
+        ("'password' => 'hunter2-Real'", "hunter2-Real"),
         ("password: P4ss.w0rd", "P4ss.w0rd"),
         ("password=demo42.secret", "demo42.secret"),
         ("password: $ecret-99", "$ecret-99"),

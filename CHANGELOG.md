@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- 0.8.4 stopped reporting a password that starts like a call or a variable:
+  `Password: Ot(_sQgO!4U`, a labeled password of the benchmark, was read as a
+  function call, and `$uperman1` as a shell variable. A call now needs an
+  argument list after its bracket, and a `$name` is a reference only as an
+  upper-case environment variable or when it is named after the secret
+  (`$DB_PASSWORD`, `$password`). On the benchmark's 1,607 documents the rules
+  report what 0.8.3 reported.
+- With the MiniLM presets, one control character in a request (the colours of
+  a terminal, the backspace of a progress bar) failed the whole request with a
+  500: the tokenizer drops those characters and the coverage check refused the
+  text. By @danielabelski, from his fork.
+- `'password' => $password` (PHP, Ruby) had its `>` reported as the secret.
+  `password: !vault |` and placeholders such as `YOUR_API_KEY` are left alone.
+
 ## [0.8.4] - 2026-12-06
 
 ### Added

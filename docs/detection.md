@@ -199,7 +199,11 @@ Since 0.8.4, what only stands for the credential is left alone: a reference
 (`${DB_PASSWORD}`, `$DB_PASSWORD`, `{{ db_password }}`, `<your-password>`), a
 constant or a type (`None`, `null`, `password: str`), code that produces the
 value (`os.environ[...]`, `getpass.getpass()`, `settings.api_key`) and an
-argument forwarded under its own name (`password=password,`). Before,
+argument forwarded under its own name (`password=password,`). Since 0.8.5 a
+call needs an argument list after its bracket and `$name` must be an upper-case
+environment variable or be named after the secret, so `Ot(_sQgO!4U` and
+`$uperman1` are passwords again; a YAML tag (`!vault |`) and a documentation
+placeholder (`YOUR_API_KEY`) are left alone. Before,
 `password = None` reached the provider as `password = [SECRET]`, and an agent
 could write that back into the file. A literal is still reported, weak ones
 included (`password=changeme`), and so is a literal next to a reference
