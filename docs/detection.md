@@ -227,6 +227,13 @@ some `.env` files:
   (`AIza`) and Hugging Face `hf_`. Prefix and length are both required, so
   `sk-` on its own or `hf_hub_download` is not a key.
 
+Since 0.8.4, more of those formats: DigitalOcean (`dop_v1_`, `doo_v1_`,
+`dor_v1_`), SendGrid (`SG.`), Slack app tokens (`xapp-`), Yandex Cloud API
+keys, IAM and OAuth tokens (`AQVN`, `t1.`, `y0_`), Tavily (`tvly-`), Groq
+(`gsk_`), NVIDIA (`nvapi-`) and the other AWS key id prefixes (`ASIA`, `ABIA`,
+`ACCA`). `passphrase` joins the assignment names. The `light` preset let all of
+these through whole.
+
 Since 0.8.1, three formats are recognized by their shape alone, after a run on
 real code showed the presets without the Privacy Filter missing them entirely:
 
