@@ -15,7 +15,7 @@ from privaite.pii.recognizer_base import RegexSpanRecognizer
 _FIELD = (
     r"(?:[a-z][a-z0-9_]{0,63}_)?"
     r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-    r"client[_-]?secret|password|passwd|smtp[_-]?secret|presented[_-]?key)"
+    r"client[_-]?secret|password|passwd|passphrase|smtp[_-]?secret|presented[_-]?key)"
 )
 _ASSIGNMENT = (
     r"(?<![\w.-])(?:\"" + _FIELD + r"\"|'" + _FIELD + r"'|(?P<name>" + _FIELD + r"))"
@@ -46,9 +46,18 @@ _KNOWN_KEY = (
     r"|github_pat_[A-Za-z0-9_]{40,}"
     r"|glpat-[A-Za-z0-9_-]{20,}"
     r"|xox[abprs]-[A-Za-z0-9-]{10,}"
-    r"|AKIA[0-9A-Z]{16}"
+    r"|(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}"
     r"|AIza[0-9A-Za-z_-]{35}"
     r"|hf_[A-Za-z0-9]{30,}"
+    r"|xapp-[0-9]-[A-Z0-9]+-[0-9]+-[a-f0-9]{32,}"
+    r"|do[opr]_v1_[a-f0-9]{64}"
+    r"|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}"
+    r"|AQVN[A-Za-z0-9_-]{35,38}"
+    r"|t1\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]{86}={0,2}"
+    r"|y[0-3]_(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{50,}"
+    r"|tvly-(?:dev-|prod-)?[A-Za-z0-9]{32,}"
+    r"|gsk_[A-Za-z0-9]{52}"
+    r"|nvapi-[A-Za-z0-9_-]{64}"
     r")(?![A-Za-z0-9_-])"
 )
 # A private key travels as an armored block. The whole block is the value, armor

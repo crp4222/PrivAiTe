@@ -121,6 +121,16 @@ def test_a_uri_password_with_no_user_name_is_reported(uri):
         key("AK" + "IA", "A1B2C3D4E5F6G7H8"),
         key("AI" + "za", "A1b2C3d4" * 4 + "A1b"),
         key("hf" + "_", "A1b2C3d4" * 4 + "A1"),
+        key("AS" + "IA", "A1B2C3D4E5F6G7H8"),
+        key("xa" + "pp-", "1-A0B1C2D3E4-1234567890123-" + "0a1b2c3d" * 8),
+        key("dop" + "_v1_", "0a1b2c3d" * 8),
+        key("SG" + ".", "A1b2C3d4E5f6G7h8I9j0K1." + "A1b2C3d4E5" * 4 + "A1b"),
+        key("AQ" + "VN", "A1b2C3d4E5" * 3 + "A1b2C3"),
+        key("t1" + ".", "A1b2C3d4E5f6." + "A1b2C3d4E5" * 8 + "A1b2C3"),
+        key("y0" + "_", "AgAAAA" + "A1b2C3d4E5" * 5),
+        key("tv" + "ly-", "A1b2C3d4" * 4),
+        key("gs" + "k_", "A1b2C3d4" * 6 + "A1b2"),
+        key("nv" + "api-", "A1b2C3d4" * 8),
     ],
 )
 def test_well_known_key_formats_are_reported_whatever_the_field(value):
@@ -139,6 +149,11 @@ def test_well_known_key_formats_are_reported_whatever_the_field(value):
         "AKIA and AIza are prefixes",
         "hf_hub_download(repo_id, filename, cache_dir)",
         "mask-0000-0000-0000-0000-0000",
+        "ASIA and ACCA are prefixes",
+        "y0_values_for_the_plot_are_computed_from_the_raw_series_in_the_notebook",
+        "tvly-is-the-prefix",
+        "SG.is.a.prefix",
+        "t1.small instance",
     ],
 )
 def test_prefixes_alone_and_lookalike_words_are_not_keys(text):
@@ -186,3 +201,8 @@ def test_an_env_name_in_the_middle_of_a_line_is_still_not_trusted(line):
 def test_a_password_name_behind_a_gutter():
     assert secrets("7\tDB_PASS=hunter2") == ["hunter2"]
     assert secrets("      - SMTP_PASS=hunter2") == ["hunter2"]
+
+
+def test_a_passphrase_assignment_is_a_password_field():
+    assert secrets("passphrase=correcthorsebattery") == ["correcthorsebattery"]
+    assert secrets('"ssh_passphrase": "correct horse"') == ["correct horse"]
