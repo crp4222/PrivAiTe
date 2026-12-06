@@ -18,6 +18,11 @@ All notable changes to this project are documented here. The format follows
   a terminal, the backspace of a progress bar) failed the whole request with a
   500: the tokenizer drops those characters and the coverage check refused the
   text. By @danielabelski, from his fork.
+- With the `light` preset, code reached the provider with addresses and
+  places in it: `os.getenv` as `<URL_1>tenv`, `self.password` as
+  `<URL_1>ssword`, `default=None` as `default=<LOCATION_1>`. A URL without a
+  scheme that stops inside a longer word is dropped, and so is a spaCy entity
+  that is exactly `None`, `True`, `False` or `null`.
 - `'password' => $password` (PHP, Ruby) had its `>` reported as the secret.
   `password: !vault |` and placeholders such as `YOUR_API_KEY` are left alone.
 

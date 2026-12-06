@@ -159,3 +159,50 @@ def test_pieces_keep_absolute_offsets():
 def test_the_first_language_finds_names_in_its_own_text(detectors, order, text):
     """docs/configuration.md: spaCy's NER is kept for the first language only."""
     assert ("PERSON", "Marie Dupont") in [(e.entity_type, e.text) for e in detectors(order, text)]
+
+
+@pytest.fixture(scope="module")
+def light():
+    # The shipped languages, French first: its model is the one that reads
+    # `None` as a place.
+    loop = asyncio.new_event_loop()
+    detector = PresidioDetector(PIIConfig(preset="light").detectors.presidio)
+    loop.run_until_complete(detector.initialize())
+    yield lambda text: [
+        (e.entity_type, e.text) for e in loop.run_until_complete(detector.detect(text))
+    ]
+    loop.close()
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'api_key = os.getenv("OPENAI_API_KEY")',
+        "password = getpass.getpass()",
+        "self.password = password or os.environ.get(name)",
+        "password: ${{ secrets.GITHUB_TOKEN }}",
+        "return self.session.post(self.endpoint, auth=(user, password))",
+    ],
+)
+def test_a_member_access_is_not_a_url(light, line):
+    """Measured on 0.8.4 with the light preset: `os.getenv` reached the provider
+    as `<URL_1>tenv`, because `.ge` is a top-level domain."""
+    assert [found for found in light(line) if found[0] == "URL"] == []
+
+
+@pytest.mark.parametrize(
+    ("line", "url"),
+    [
+        ("Docs are at example.org/setup for now.", "example.org/setup"),
+        ("see https://internal.acme.io/runbook", "https://internal.acme.io/runbook"),
+        ("mirror: www.acme-mirror.net", "www.acme-mirror.net"),
+    ],
+)
+def test_a_real_address_is_still_a_url(light, line, url):
+    assert ("URL", url) in light(line)
+
+
+@pytest.mark.parametrize("constant", ["None", "True", "False", "null"])
+def test_a_code_constant_is_not_a_named_entity(light, constant):
+    line = f"password: str = Field(default={constant})"
+    assert [found for found in light(line) if found[1] == constant] == []

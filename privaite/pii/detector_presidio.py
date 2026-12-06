@@ -311,6 +311,10 @@ class PresidioDetector(PIIDetector):
                 and not _looks_like_name(span)
             ):
                 continue
+            if recognizer == "SpacyRecognizer" and span in _CODE_CONSTANTS:
+                continue
+            if result.entity_type == "URL" and _is_word_fragment(text, result.start, result.end):
+                continue
             pieces = [(result.start, result.end)]
             if result.entity_type == "DATE_TIME" and recognizer == "SpacyRecognizer":
                 pieces = _date_pieces(text, result.start, result.end)
@@ -385,6 +389,25 @@ def _date_pieces(text: str, start: int, end: int) -> list[tuple[int, int]]:
             pieces.append((start + offset + left, start + offset + right))
         offset = cut.end() if cut else len(span)
     return pieces
+
+
+# spaCy reads the constants of a programming language as places or people.
+_CODE_CONSTANTS = frozenset({"None", "True", "False", "null", "NULL", "nil", "undefined", "NaN"})
+
+
+def _is_word_fragment(text: str, start: int, end: int) -> bool:
+    """A URL without a scheme that stops inside a longer word.
+
+    Presidio's URL pattern accepts a bare domain, and several top-level domains
+    are the first letters of ordinary identifiers: `os.environ.ge|t(`,
+    `self.pa|ssword`, `secrets.GI|THUB_TOKEN`. A domain never ends in the
+    middle of a word, so such a match is a member access, not an address.
+    """
+    span = text[start:end]
+    if "://" in span or span.lower().startswith("www."):
+        return False
+    before, after = text[start - 1 : start] if start else "", text[end : end + 1]
+    return after.isalnum() or after == "_" or before.isalnum() or (before != "" and before in "_.")
 
 
 def _looks_like_name(text: str) -> bool:
