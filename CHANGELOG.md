@@ -4,9 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.8.5] - 2026-12-06
 
 ### Changed
+- The benchmark was run again on this version, all five presets on the 1,607
+  documents of [privaite-bench](https://github.com/crp4222/privaite-bench).
+  `onnx`, `max`, `minilm` and `ultrafast` mask exactly what the published runs
+  masked. `light` goes from 44.8% to 44.7% of direct identifiers on the three
+  held-out corpora: 45 wrong URL matches are gone (`approach.Th`), and one of
+  them covered a name by accident.
 - A commit pinned after `owner/repo@` and an image digest after `@` are no
   longer redacted when a model reports them: forty hexadecimal characters look
   like a credential, and with `SECRET` redacted a workflow file reached the

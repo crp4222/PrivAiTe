@@ -461,7 +461,7 @@ class PIIConfig(StrictModel):
     # Default to the full ONNX suite (72.7% of direct identifiers on the README
     # benchmark, 196 ms per document): it detects everything the light preset
     # does plus secrets and passwords. preset: "light" is the fast Presidio-only
-    # path (44.8%, 60 ms); preset: null drives detectors by hand. Do NOT also pin
+    # path (44.7%, 60 ms); preset: null drives detectors by hand. Do NOT also pin
     # detectors.presidio.entities to a short allowlist on the light path: that
     # restricts it to those types only.
     preset: str | None = "onnx"
