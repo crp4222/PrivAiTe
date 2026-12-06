@@ -195,6 +195,16 @@ such as `OPENAI_API_KEY` and `DB_PASSWORD`, case-insensitively. They also
 recognize passwords in `scheme://user:password@host` and plaintext
 `Authorization: Bearer ...` headers.
 
+Since 0.8.4, what only stands for the credential is left alone: a reference
+(`${DB_PASSWORD}`, `$DB_PASSWORD`, `{{ db_password }}`, `<your-password>`), a
+constant or a type (`None`, `null`, `password: str`), code that produces the
+value (`os.environ[...]`, `getpass.getpass()`, `settings.api_key`) and an
+argument forwarded under its own name (`password=password,`). Before,
+`password = None` reached the provider as `password = [SECRET]`, and an agent
+could write that back into the file. A literal is still reported, weak ones
+included (`password=changeme`), and so is a literal next to a reference
+(`"${PREFIX}hunter2"`).
+
 Since 0.7.2, three more shapes are covered, because the model missed them on
 some `.env` files:
 

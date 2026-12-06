@@ -18,7 +18,7 @@ _FIELD = (
     r"client[_-]?secret|password|passwd|smtp[_-]?secret|presented[_-]?key)"
 )
 _ASSIGNMENT = (
-    r"(?<![\w.-])(?:\"" + _FIELD + r"\"|'" + _FIELD + r"'|" + _FIELD + r")"
+    r"(?<![\w.-])(?:\"" + _FIELD + r"\"|'" + _FIELD + r"'|(?P<name>" + _FIELD + r"))"
     r"[ \t]*[:=][ \t]*"
 )
 # .env files and shell exports declare a credential as an upper-case name at the
@@ -99,6 +99,54 @@ _METAVARIABLE = r"(?:<[^\s\"'`]*>|\[[^\s\"'`]*\]|\{[^\s\"'`]*\}|(?-i:[A-Z][A-Z_]
 _UNQUOTED = (
     r"(?!\\+[\"'])(?!\$\()(?!" + _SHELL_REFERENCE + _VALUE_END + r")(?!" + _METAVARIABLE + r")"
 )
+# In source code, what follows a credential field is often not the credential
+# but something that stands for it or produces it: a reference (${DB_PASSWORD},
+# {{ db_password }}, <password>), a constant (None, null), a type
+# (password: str), an expression (os.environ[...], getpass.getpass(),
+# settings.api_key), the argument forwarded under its own name
+# (password=password). Reporting those hides no secret and corrupts the file an
+# agent is about to edit. Only a whole value is skipped: a literal next to a
+# reference ("${PREFIX}hunter2"), a weak password (changeme) and a member whose
+# name says nothing (user.name) are still reported.
+_IDENTIFIER = r"[a-z_][a-z0-9_]*"
+_MEMBER = r"(?:\.|::|->)"
+_CODE_PATH = _IDENTIFIER + r"(?:" + _MEMBER + _IDENTIFIER + r")*"
+_AFTER_EXPRESSION = r"[,;)\]}]*:?" + _VALUE_END
+_REFERENCE = (
+    r"(?:\$" + _IDENTIFIER + r"|\$\{" + _CODE_PATH + r"\}|%" + _IDENTIFIER + r"%"
+    r"|<[^\"'`<>\r\n]{1,64}>)"
+)
+# credentials.password, process.env.DB_PASSWORD: a member whose name says it
+# holds the secret. Letters and underscores only, so that a dotted password
+# with digits in it (a literal in a properties file) is still reported.
+_PLAIN = r"[a-z_]+"
+_NAMED_MEMBER = (
+    _PLAIN
+    + r"(?:"
+    + _MEMBER
+    + _PLAIN
+    + r")*"
+    + _MEMBER
+    + r"[a-z_]*(?:password|passwd|pwd|pass|secret|token|key)"
+)
+_NOT_CODE = (
+    # A template or a command substitution opens: the rest is an expression.
+    r"(?!\$\{\{|\{\{|\$\(|#\{)"
+    r"(?!" + _REFERENCE + _AFTER_EXPRESSION + r")"
+    r"(?!(?:none|null|nil|undefined|true|false)" + _AFTER_EXPRESSION + r")"
+    r"(?!(?:str|string|secretstr|bytes|int|bool|boolean|float|number|any|char)\??"
+    + _AFTER_EXPRESSION
+    + r")"
+    r"(?!(?:new|await)[ \t]+[a-z_])"
+    r"(?!" + _CODE_PATH + r"[(\[])"
+    r"(?!" + _NAMED_MEMBER + _AFTER_EXPRESSION + r")"
+)
+# password=password, in a call: the variable, not a value. Alone on its line it
+# is the default credential of an .env file and stays reported.
+_NOT_FORWARDED = r"(?!(?P=name)(?:\)|," + _VALUE_END + r"))"
+# A quoted value that is nothing but a reference.
+_NOT_QUOTED_REFERENCE = r"(?!(?:" + _REFERENCE + r"|\$?\{\{[^\"'\r\n]*\}\})[\"'])"
+
 # In prose the option is followed by a word, not a value ("use --password to
 # set it"). Only the space-separated form reads that way, and only these words
 # are skipped: a weak password such as "changeme" is still a value.
@@ -153,22 +201,27 @@ class StructuredSecretRecognizer(RegexSpanRecognizer):
             name="StructuredSecretRecognizer",
         )
         patterns = [
-            _ASSIGNMENT + r'"(?P<value>(?:[^"\\\r\n]|\\[^\r\n])+)"',
-            _ASSIGNMENT + r"'(?P<value>(?:[^'\\\r\n]|\\[^\r\n])+)'",
+            _ASSIGNMENT + r'"' + _NOT_QUOTED_REFERENCE + r'(?P<value>(?:[^"\\\r\n]|\\[^\r\n])+)"',
+            _ASSIGNMENT + r"'" + _NOT_QUOTED_REFERENCE + r"(?P<value>(?:[^'\\\r\n]|\\[^\r\n])+)'",
             # Unquoted values end at whitespace. Commas, semicolons and braces
             # may be password characters: trimming them would leave a fragment
             # exposed. Use quoted values to disambiguate structural delimiters.
             # Do not start this alternative inside an unterminated quote.
-            _ASSIGNMENT + r"(?P<value>[^\s\"'`]+)",
+            _ASSIGNMENT + _NOT_CODE + _NOT_FORWARDED + r"(?P<value>[^\s\"'`]+)",
             # RFC-style URI userinfo. Restrict delimiters so a later email or
             # another URL cannot be mistaken for the password's closing @. The
             # user name can be empty: redis://:password@host is the usual form.
             r"\b[a-z][a-z0-9+.-]{0,31}://[^\s/:@?#\"'<>]*:"
+            r"(?!(?:\$" + _IDENTIFIER + r"|\$\{" + _CODE_PATH + r"\}|%" + _IDENTIFIER + r"%)@)"
             r"(?P<value>[^\s/@?#\"'<>]+)@",
             _ENV_LINE + _ENV_NAME + r"[\"']?(?P<value>" + _OPAQUE + r")",
-            _ENV_LINE + _ENV_PASSWORD + r'"(?P<value>(?:[^"\\\r\n]|\\[^\r\n])+)"',
-            _ENV_LINE + _ENV_PASSWORD + r"'(?P<value>[^'\r\n]+)'",
-            _ENV_LINE + _ENV_PASSWORD + r"(?P<value>[^\s\"'`]+)",
+            _ENV_LINE
+            + _ENV_PASSWORD
+            + r'"'
+            + _NOT_QUOTED_REFERENCE
+            + r'(?P<value>(?:[^"\\\r\n]|\\[^\r\n])+)"',
+            _ENV_LINE + _ENV_PASSWORD + r"'" + _NOT_QUOTED_REFERENCE + r"(?P<value>[^'\r\n]+)'",
+            _ENV_LINE + _ENV_PASSWORD + _NOT_CODE + r"(?P<value>[^\s\"'`]+)",
             r"(?P<value>" + _KNOWN_KEY + r")",
             _AUTH_HEADER + r"bearer[ \t]+(?P<value>[a-z0-9._~+/-]+={0,2})",
             _AUTH_HEADER + r"basic[ \t]+(?P<value>[a-z0-9+/]{8,}={0,2})(?![a-z0-9+/=])",

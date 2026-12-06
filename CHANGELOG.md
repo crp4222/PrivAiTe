@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- The credential rules reported code and references as secrets: `password =
+  None`, `def login(user, password=None):`, `api_key: "${OPENAI_API_KEY}"`,
+  `password = os.environ["DB_PASSWORD"]`. With `SECRET: redact`, an agent read
+  `password = [SECRET]` in place of its own source and could write it back. A
+  reference, a constant, a type, an expression and an argument forwarded under
+  its own name are now left alone; literal values, weak passwords included,
+  are reported as before. On CredData (held-out side, 4,902 windows of real
+  code) the rules alone report 89 fewer spans and lose no labeled credential.
+
 ## [0.8.3] - 2026-11-22
 
 ### Fixed
