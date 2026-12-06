@@ -470,6 +470,10 @@ class PIIConfig(StrictModel):
     # Strings that only look like PII (OpenSSH algorithm names read as e-mail
     # addresses). Empty by default: nothing is let through unless listed.
     allow_list: list[AllowListEntry] = Field(default_factory=list)
+    # A commit pinned after owner/repo@ and an image digest after @ are public
+    # content addresses, and a shape the models take for a credential. A model
+    # detection inside one is let through; false redacts them like the rest.
+    exempt_content_addresses: bool = True
     merge_strategy: str = "union"
     overlap_resolution: str = "highest_score"
     # Fail closed by default: if anonymization raises, block the request rather

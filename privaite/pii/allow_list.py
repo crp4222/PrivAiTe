@@ -123,6 +123,40 @@ def compile_rules(entries: Iterable[AllowListEntry]) -> tuple[AllowRule, ...]:
     return tuple(rules)
 
 
+# Content addresses: a commit pinned after owner/repo@ (a GitHub Actions step,
+# a dependency), with the version comment a workflow puts after it, and an
+# image digest after @. They are public by construction, and forty or
+# sixty-four hexadecimal characters are a shape the models take for a
+# credential: with SECRET redacted, a workflow file reached the provider as
+# `uses: actions/[SECRET]`, and an agent wrote that back. Kept narrow on
+# purpose: a bare hash, or one behind a credential field, is not exempted.
+_CONTENT_ADDRESS = re.compile(
+    r"(?<![\w.@-])[\w.-]+/[\w./-]+@[0-9a-f]{40}(?![0-9a-f])(?:[ \t]+#[ \t]*v?[0-9][\w.-]*)?"
+    r"|(?<![\w./:@-])[\w./:-]+@sha256:[0-9a-f]{64}(?![0-9a-f])"
+)
+
+
+def content_address_spans(text: str) -> list[tuple[int, int]]:
+    if "@" not in text:
+        return []
+    return [match.span() for match in _CONTENT_ADDRESS.finditer(text)]
+
+
+def _in_content_address(
+    detection: PIIEntity, spans: Sequence[tuple[int, int]], blocked: frozenset[str]
+) -> bool:
+    """A detection a model made on shape alone, inside a content address.
+
+    Never a type the operator blocks, and never a SECRET the credential rules
+    reported: a field name saying "this is a credential" outranks the shape.
+    """
+    if detection.entity_type in blocked:
+        return False
+    if detection.entity_type == "SECRET" and detection.source == "presidio":
+        return False
+    return any(start <= detection.start and detection.end <= end for start, end in spans)
+
+
 def _sorted_and_disjoint(spans: Sequence[PIIEntity]) -> bool:
     return all(spans[i].end <= spans[i + 1].start for i in range(len(spans) - 1)) and all(
         spans[i].start <= spans[i + 1].start for i in range(len(spans) - 1)
@@ -144,6 +178,9 @@ def apply_allow_list(
     raw: Iterable[PIIEntity],
     rules: Sequence[AllowRule],
     protected: frozenset[str] = ALWAYS_PROTECTED,
+    *,
+    content_addresses: Sequence[tuple[int, int]] = (),
+    blocked: frozenset[str] = frozenset(),
 ) -> AllowListVerdict:
     """Split the merged detections into the ones to redact and the ones let
     through, with the detections that stood in the way.
@@ -152,8 +189,13 @@ def apply_allow_list(
     through only when at least one raw detection covers it and every raw
     detection overlapping it is allowed by some rule, on that detection's own
     type and text. With no rules, everything is redacted and nothing is spent.
+
+    ``content_addresses`` are the spans `content_address_spans` found in the
+    text: a model detection inside one counts as allowed (see
+    `_in_content_address`), under the same rule that every detection under a
+    merged span must be.
     """
-    if not rules or not merged:
+    if (not rules and not content_addresses) or not merged:
         return AllowListVerdict(list(merged), [], [])
     verdict: list[bool | None] = [None] * len(merged)
     allowed_under: list[bool] = [False] * len(merged)
@@ -178,7 +220,9 @@ def apply_allow_list(
         if not touched:
             continue
         value = text[detection.start : detection.end]
-        ok = any(rule.allows(detection.entity_type, value, protected) for rule in rules)
+        ok = any(rule.allows(detection.entity_type, value, protected) for rule in rules) or (
+            bool(content_addresses) and _in_content_address(detection, content_addresses, blocked)
+        )
         for i in touched:
             previous = verdict[i]
             verdict[i] = ok if previous is None else (previous and ok)

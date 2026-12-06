@@ -243,8 +243,9 @@ on the machine.
   redact `SECRET` for good ([entity overrides](configuration.md#entity-overrides-per-type-methods)):
   the model reads `[SECRET]`, and when it rewrites that text it writes
   `[SECRET]` into the file. For a real secret that is the point, the agent can
-  neither use it nor send it anywhere. For a detection that is wrong (a commit
-  hash, a digest), the file is damaged. Setting `SECRET` to `placeholder`
+  neither use it nor send it anywhere. For a detection that is wrong (a bare commit
+  hash; pinned actions and image digests are let through since 0.8.5), the file
+  is damaged. Setting `SECRET` to `placeholder`
   makes such an error harmless, since the value is restored in the reply and
   in tool-call arguments. The price: a real secret is restored in tool calls
   too, so a command the model was tricked into writing can carry it off the

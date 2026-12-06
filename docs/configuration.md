@@ -417,6 +417,24 @@ it. The list applies wherever the engine scans: message content, tool-call
 arguments, the agent CLI gateway and the detection cache (its key changes with
 the list). The LiteLLM guardrail and the Open WebUI filter do not expose it yet.
 
+
+### Content addresses (built in since 0.8.5)
+
+A commit pinned after `owner/repo@` (a GitHub Actions step, a dependency), with
+the version comment a workflow puts after it, and an image digest after `@`
+(`python:3.13-slim@sha256:...`) are public by construction. They are also a
+shape the models take for a credential: on 0.8.4 a workflow file reached the
+provider as `uses: actions/[SECRET] # v7`, and an agent wrote that back. A model
+detection that lies inside such an address is let through, and reported under
+`allowed` by `/v1/pii/inspect`. Kept narrow on purpose:
+
+- a bare hash (`commit 3d3c...`) or a digest with nothing before it is not exempted;
+- a detection that reaches outside the address stays redacted whole;
+- a `SECRET` reported by the credential rules is kept (a field name outranks the shape);
+- a type listed in `block_entities` still blocks.
+
+`pii.exempt_content_addresses: false` redacts them like everything else.
+
 ## Languages
 
 7 languages supported with spaCy NER and contextual patterns: FR, EN, DE, ES, IT

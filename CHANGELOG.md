@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- A commit pinned after `owner/repo@` and an image digest after `@` are no
+  longer redacted when a model reports them: forty hexadecimal characters look
+  like a credential, and with `SECRET` redacted a workflow file reached the
+  provider as `uses: actions/[SECRET] # v7`. A bare hash, a detection that
+  reaches outside the address, a `SECRET` from the credential rules and a
+  blocked type are handled as before. `pii.exempt_content_addresses: false`
+  turns it off. See
+  [content addresses](docs/configuration.md#content-addresses-built-in-since-085).
+
 ### Fixed
 - 0.8.4 stopped reporting a password that starts like a call or a variable:
   `Password: Ot(_sQgO!4U`, a labeled password of the benchmark, was read as a

@@ -7,7 +7,12 @@ import logging
 from typing import Any, NamedTuple
 
 from privaite.config.schema import PIIConfig
-from privaite.pii.allow_list import ALWAYS_PROTECTED, apply_allow_list, compile_rules
+from privaite.pii.allow_list import (
+    ALWAYS_PROTECTED,
+    apply_allow_list,
+    compile_rules,
+    content_address_spans,
+)
 from privaite.pii.anonymizer import Anonymizer
 from privaite.pii.cache import DetectionCache, entities_from_spans, spans_from_entities
 from privaite.pii.deanonymizer import DeAnonymizer
@@ -777,6 +782,7 @@ class PIIEngine:
                 cfg.detectors.model_dump_json(),
                 json.dumps([p.model_dump() for p in cfg.custom_patterns], sort_keys=True),
                 json.dumps([e.model_dump() for e in cfg.allow_list], sort_keys=True),
+                str(cfg.exempt_content_addresses),
                 cfg.merge_strategy,
                 cfg.overlap_resolution,
                 self.anonymizer.config.model_dump_json(),
@@ -852,7 +858,15 @@ class PIIEngine:
             # detection under it (see privaite/pii/allow_list.py). A span with
             # a detection the list does not cover stays whole.
             verdict = apply_allow_list(
-                text, merged, all_entities, self._allow_rules, self._allow_protected
+                text,
+                merged,
+                all_entities,
+                self._allow_rules,
+                self._allow_protected,
+                content_addresses=(
+                    content_address_spans(text) if self.config.exempt_content_addresses else ()
+                ),
+                blocked=frozenset(self._blocked),
             )
         except Exception:
             # merge_entities receives source_text for overlap resolution; keep

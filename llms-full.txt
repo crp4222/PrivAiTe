@@ -1028,6 +1028,24 @@ it. The list applies wherever the engine scans: message content, tool-call
 arguments, the agent CLI gateway and the detection cache (its key changes with
 the list). The LiteLLM guardrail and the Open WebUI filter do not expose it yet.
 
+
+### Content addresses (built in since 0.8.5)
+
+A commit pinned after `owner/repo@` (a GitHub Actions step, a dependency), with
+the version comment a workflow puts after it, and an image digest after `@`
+(`python:3.13-slim@sha256:...`) are public by construction. They are also a
+shape the models take for a credential: on 0.8.4 a workflow file reached the
+provider as `uses: actions/[SECRET] # v7`, and an agent wrote that back. A model
+detection that lies inside such an address is let through, and reported under
+`allowed` by `/v1/pii/inspect`. Kept narrow on purpose:
+
+- a bare hash (`commit 3d3c...`) or a digest with nothing before it is not exempted;
+- a detection that reaches outside the address stays redacted whole;
+- a `SECRET` reported by the credential rules is kept (a field name outranks the shape);
+- a type listed in `block_entities` still blocks.
+
+`pii.exempt_content_addresses: false` redacts them like everything else.
+
 ## Languages
 
 7 languages supported with spaCy NER and contextual patterns: FR, EN, DE, ES, IT
@@ -1981,8 +1999,9 @@ on the machine.
   redact `SECRET` for good ([entity overrides](configuration.md#entity-overrides-per-type-methods)):
   the model reads `[SECRET]`, and when it rewrites that text it writes
   `[SECRET]` into the file. For a real secret that is the point, the agent can
-  neither use it nor send it anywhere. For a detection that is wrong (a commit
-  hash, a digest), the file is damaged. Setting `SECRET` to `placeholder`
+  neither use it nor send it anywhere. For a detection that is wrong (a bare commit
+  hash; pinned actions and image digests are let through since 0.8.5), the file
+  is damaged. Setting `SECRET` to `placeholder`
   makes such an error harmless, since the value is restored in the reply and
   in tool-call arguments. The price: a real secret is restored in tool calls
   too, so a command the model was tricked into writing can carry it off the
