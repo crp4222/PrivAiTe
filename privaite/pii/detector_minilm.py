@@ -197,6 +197,11 @@ def materialize_package(files: list[Path], package: str) -> Path:
     return target
 
 
+_CONTROLS_AS_SPACES = {
+    cp: " " for cp in (*range(0x20), *range(0x7F, 0xA0)) if cp not in (0x09, 0x0A, 0x0D)
+}
+
+
 class MiniLMDetector(PIIDetector):
     def __init__(self, config: MiniLMDetectorConfig) -> None:
         self.config = config
@@ -338,15 +343,19 @@ class MiniLMDetector(PIIDetector):
         return [piece for entity in entities for piece in refine_spans(text, entity)]
 
     def _run_inference(self, text: str) -> list[dict]:
+        # XLM-R drops C0/C1 control characters from its offsets (backspace in a
+        # progress bar, ESC in coloured output), and the coverage check then
+        # blocks the request. Spaces keep every offset into the original text.
+        normalized = text.translate(_CONTROLS_AS_SPACES)
         encoding = self._tokenizer(
-            text, add_special_tokens=False, truncation=False, return_offsets_mapping=True
+            normalized, add_special_tokens=False, truncation=False, return_offsets_mapping=True
         )
         ids, offsets = encoding["input_ids"], encoding["offset_mapping"]
         if len(offsets) != len(ids):
             raise RuntimeError("Inconsistent MiniLM token encoding lengths")
         ranges = _window_ranges(len(ids), _CONTENT_TOKENS, WINDOW_OVERLAP)
         _check_window_coverage(ranges, len(ids))
-        _check_text_coverage(offsets, text, unscanned_is_harmless)
+        _check_text_coverage(offsets, normalized, unscanned_is_harmless)
         rows = [self._run_window(ids[start:end], offsets[start:end]) for start, end in ranges]
         labels, scores, kept = _stitch_windows(rows, WINDOW_OVERLAP)
         spans = decode_bioes_spans(labels, scores, kept, text, _SEPARATOR_BEARING)

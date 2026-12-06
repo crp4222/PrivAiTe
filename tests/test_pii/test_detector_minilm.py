@@ -683,6 +683,48 @@ async def test_a_zero_width_space_does_not_block_the_request():
 
 
 @pytest.mark.asyncio
+async def test_terminal_control_characters_do_not_block_detection():
+    detector, _ = _detector()
+
+    class TerminalTokenizer(_WordTokenizer):
+        def __call__(self, text, **kwargs):
+            # XLM-R's offsets can lose a printable character next to ESC/BEL.
+            cleaned = text.replace("\x1b[31m", " [31 ").replace("\x07", " ")
+            return super().__call__(cleaned, **kwargs)
+
+    tokenizer = TerminalTokenizer()
+    detector._tokenizer = tokenizer
+    detector._logits = _RuleLogits(tokenizer)
+
+    entities = await detector.detect("\x1b[31m NameA KEY123 \x1b[0m\x07")
+
+    assert [e.text for e in entities] == ["NameA", "KEY123"]
+
+
+_CONTROLS = [chr(c) for c in (*range(0x20), *range(0x7F, 0xA0)) if c not in (0x09, 0x0A, 0x0D)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", _CONTROLS, ids=lambda c: f"{ord(c):#04x}")
+async def test_no_control_character_blocks_detection(control):
+    """XLM-R drops every C0/C1 control from its offsets: a backspace in a progress
+    bar used to block the whole request (500) through the coverage check."""
+    detector, _ = _detector()
+
+    class DroppingControls(_WordTokenizer):
+        def __call__(self, text, **kwargs):
+            return super().__call__("".join(" " if c in _CONTROLS else c for c in text), **kwargs)
+
+    tokenizer = DroppingControls()
+    detector._tokenizer = tokenizer
+    detector._logits = _RuleLogits(tokenizer)
+
+    entities = await detector.detect(f"done{control} NameA{control}KEY123 ")
+
+    assert [e.text for e in entities] == ["NameA", "KEY123"]
+
+
+@pytest.mark.asyncio
 async def test_a_decomposed_accent_stays_masked_with_its_name():
     """macOS writes file names decomposed: "José" arrives as "Jose" + U+0301."""
     detector, _ = _detector()
