@@ -1,15 +1,7 @@
-"""Request scrubbing for the gateway protocols.
+"""Native request adapters for the default gateway field policy.
 
-Only content-bearing subtrees are scanned, matching the documented boundary:
-tool/function definitions, the agent's own `system`/`instructions` prompt, and
-JSON object keys are never REWRITTEN. Every scanned string still flows through
-the engine's single choke point (PIIEngine._anonymize_text) via scrub_document,
-so the block_entities gate and the fail-closed policy apply unchanged.
-
-The agent's own prompt is the one field that is read without being rewritten:
-`system`/`instructions` go through PIIEngine.gate_document, which runs the same
-gate and discards the scrubbed copy. So block_entities rejects the whole request
-wherever the type sits, while the prompt still reaches the provider verbatim.
+The opt-in strict adapter classifies every accepted envelope in field_policy.
+Both paths reserve the entire input and share the engine's block and restore rules.
 """
 
 from __future__ import annotations
@@ -17,6 +9,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from privaite.config.schema import GatewayContentPolicy
+from privaite.gateway.code_privacy import current_code_policy
+from privaite.pii.cache_scope import immutable_segment
 from privaite.pii.engine import PIIEngine
 from privaite.pii.mapping import PIIMapping
 from privaite.pii.window_cache import inference_request
@@ -105,9 +100,30 @@ _BINARY_PART_TYPES = frozenset(
 )
 
 
+async def _apply_content_policy(
+    engine: PIIEngine,
+    body: dict,
+    mapping: PIIMapping,
+    policy: GatewayContentPolicy,
+    anthropic: bool,
+) -> dict:
+    from privaite.gateway.field_policy import FieldAdapter
+
+    adapter = FieldAdapter(engine, mapping, policy)
+    if policy.unknown_fields == "reject":
+        return await adapter.strict_request(body, anthropic)
+    if policy.opaque_content == "reject" or policy.tool_definitions != "passthrough":
+        await adapter.check_special(body)
+    result = dict(body)
+    prompt = "system" if anthropic else "instructions"
+    if prompt in body:
+        result[prompt] = await adapter.prompt(prompt, body[prompt])
+    return result
+
+
 @inference_request
 async def scrub_anthropic_request(
-    engine: PIIEngine, body: dict[str, Any]
+    engine: PIIEngine, body: dict[str, Any], policy: GatewayContentPolicy | None = None
 ) -> tuple[dict[str, Any], PIIMapping]:
     """Scrub an Anthropic Messages (or count_tokens) request body.
 
@@ -119,12 +135,17 @@ async def scrub_anthropic_request(
     `system` is still gated (see gate_document): relayed verbatim, but a
     blocked type found there rejects the request.
     """
-    mapping = PIIMapping()
+    mapping = PIIMapping(code_policy=current_code_policy.get())
     # The whole body, relayed parts included: a literal "<PERSON_1>" in
     # `system` (CLAUDE.md), a tool definition or a later tool_result must keep
     # that number to itself (see Anonymizer._shield_literals).
     mapping.reserve(body)
-    new_body = dict(body)
+    if policy is not None:
+        new_body = await _apply_content_policy(engine, body, mapping, policy, True)
+        if policy.unknown_fields == "reject":
+            return new_body, mapping
+    else:
+        new_body = dict(body)
     messages = body.get("messages")
     if isinstance(messages, list):
         new_body["messages"] = [
@@ -133,7 +154,8 @@ async def scrub_anthropic_request(
     # The agent's own prompt is relayed as it came in, but block_entities is a
     # hard policy stop on the REQUEST: an operator who blocks a type must not
     # get a 200 just because the type sat in `system` instead of a message.
-    await engine.gate_document(body.get("system"))
+    if policy is None:
+        await engine.gate_document(body.get("system"))
     return new_body, mapping
 
 
@@ -229,7 +251,8 @@ async def _scrub_tool_result_block(
     if "content" not in block:
         return block
     new_block = dict(block)
-    new_block["content"] = await _scrub_block_content(engine, block["content"], mapping)
+    with immutable_segment():
+        new_block["content"] = await _scrub_block_content(engine, block["content"], mapping)
     return new_block
 
 
@@ -298,7 +321,7 @@ async def _scrub_search_result_block(
 
 @inference_request
 async def scrub_responses_request(
-    engine: PIIEngine, body: dict[str, Any]
+    engine: PIIEngine, body: dict[str, Any], policy: GatewayContentPolicy | None = None
 ) -> tuple[dict[str, Any], PIIMapping]:
     """Scrub an OpenAI Responses request: `input` item by item (role message,
     tool calls and their outputs, typed actions, bare string) plus
@@ -306,10 +329,15 @@ async def scrub_responses_request(
     agent's own prompt, parity with the Anthropic `system` field) but is still
     gated (see gate_document); opaque and binary items are relayed
     byte-for-byte (see _RESPONSES_OPAQUE_TYPES)."""
-    mapping = PIIMapping()
+    mapping = PIIMapping(code_policy=current_code_policy.get())
     # Same reservation as the Anthropic path, `instructions` included.
     mapping.reserve(body)
-    new_body = dict(body)
+    if policy is not None:
+        new_body = await _apply_content_policy(engine, body, mapping, policy, False)
+        if policy.unknown_fields == "reject":
+            return new_body, mapping
+    else:
+        new_body = dict(body)
     input_value = body.get("input")
     if isinstance(input_value, str):
         if input_value:
@@ -329,7 +357,8 @@ async def scrub_responses_request(
         }
         new_body["prompt"] = new_prompt
     # Relayed verbatim, still gated: same rule as the Anthropic `system` field.
-    await engine.gate_document(body.get("instructions"))
+    if policy is None:
+        await engine.gate_document(body.get("instructions"))
     return new_body, mapping
 
 
@@ -385,7 +414,8 @@ async def _scrub_typed_item(
     # alike (computer_call_output is opaque and never reaches here).
     if itype.endswith("_output") and "output" in item:
         new_item = dict(item)
-        new_item["output"] = await _scrub_data_value(engine, item["output"], mapping)
+        with immutable_segment():
+            new_item["output"] = await _scrub_data_value(engine, item["output"], mapping)
         return new_item
     return None
 

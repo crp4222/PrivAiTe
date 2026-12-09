@@ -152,3 +152,38 @@ def test_resolve_torch_device_auto(monkeypatch, mps, cuda, expected):
 
 def test_resolve_torch_device_passes_explicit_through():
     assert resolve_torch_device("cpu") == "cpu"
+
+
+async def test_batched_windows_keep_offsets_and_refuse_missing_rows():
+    from privaite.pii.detector_base import hf_pipeline_extract
+
+    text = ("a " * 1000 + "Marker ") * 5
+
+    def one(piece):
+        start = piece.find("Marker")
+        return (
+            []
+            if start < 0
+            else [{"entity_group": "PER", "score": 1, "start": start, "end": start + 6}]
+        )
+
+    options = dict(
+        predict=one,
+        extract=hf_pipeline_extract,
+        label_mapping={"PER": "PERSON"},
+        score_threshold=0.5,
+        source="test",
+    )
+    expected = await windowed_ner_detect(text, **options)
+    calls = []
+
+    def batch(pieces):
+        calls.append(len(pieces))
+        return [one(piece) for piece in pieces]
+
+    assert await windowed_ner_detect(text, **options, batch_size=3, predict_batch=batch) == expected
+    assert expected and max(calls) == 3
+    import pytest
+
+    with pytest.raises(RuntimeError, match="omitted a window"):
+        await windowed_ner_detect(text, **options, batch_size=3, predict_batch=lambda _: [])

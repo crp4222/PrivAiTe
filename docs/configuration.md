@@ -331,10 +331,14 @@ never served again; it is removed from memory on the first cache write after
 its expiry, and the whole cache is cleared at engine shutdown, so only a
 process that goes completely idle holds its last (expired, unusable) entries
 longer, until that next write or shutdown. The full delta,
-including the multi-user dedup timing side channel, is spelled out in the
+including the credential and session boundaries, is spelled out in the
 [threat model](threat-model.md). Enable it if you use the
 [agent CLI gateway](gateway.md) or any client that resends conversation
 history; leave it off if the stricter memory posture matters more than latency.
+
+HTTP cache keys include the authenticated principal (or presented upstream credential in the native compatibility modes), the field policy and detector configuration. With `auth.enabled: false` the OpenAI-compatible endpoints share one partition, since no credential tells their callers apart; a native gateway request without a credential gets a fresh one. Under the default `scope: session`, secure profiles use `X-PrivAiTe-Session` or a native CLI session header (`x-claude-code-session-id`, `session_id`, or `x-codex-session-id`). A missing or ambiguous ID gets a fresh request partition. The legacy profile can reuse one partition per credential when this header is absent. With `scope: segments`, historical tool-output leaves can be reused across sessions of that principal. With `scope: tenant`, all identical leaves can. The process shares an LRU capacity budget, limited by both `max_entries` (4096) and `max_spans` (65536, counting allowed and rejected span metadata). A document exceeding the span budget still receives the full scan. The request-local ONNX window cache continues to run independently.
+
+The Torch-backed `bert_ner` and `mlmodel` detectors accept `batch_size` from 1 to 32. Batches group windows within one document. The default is 1. The pinned MiniLM ONNX export has a fixed batch dimension of one.
 
 ## Custom regex patterns
 

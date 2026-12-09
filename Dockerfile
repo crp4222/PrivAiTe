@@ -57,8 +57,13 @@ EXPOSE 8400
 # /ready, not /health: /health is a static dict that answers ok even when the
 # PII engine is missing and every request 502s. /ready returns 503 until the
 # engine is up. The start period covers the first-run model load.
+# With server.tls_certfile the listener speaks TLS only, so the probe then
+# tries https (-k: it reads a status on its own loopback, and the certificate
+# is rarely issued for localhost). A listener that requires a client
+# certificate (server.tls_client_ca), a Unix socket or another port needs its
+# own --health-cmd.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
-    CMD curl -f http://localhost:8400/ready || exit 1
+    CMD curl -fs http://localhost:8400/ready || curl -fsk https://localhost:8400/ready || exit 1
 
 # Config selection, in order: a mounted config/privaite.yaml wins; otherwise, if
 # OPENAI_API_KEY is set, the drop-in OpenAI config is used (docker run -e

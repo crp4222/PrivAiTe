@@ -20,8 +20,9 @@ from privaite.api.pipeline import (
     stream_or_error,
     validate_model,
 )
-from privaite.config.schema import PrivAiTeConfig
+from privaite.config.schema import GatewayContentPolicy, PrivAiTeConfig
 from privaite.providers.router import ProviderRouter
+from privaite.utils.errors import openai_error
 
 logger = logging.getLogger("privaite.api.chat")
 
@@ -86,22 +87,46 @@ async def chat_completions(
     pii_engine: Any = Depends(get_pii_engine),
     provider_router: ProviderRouter = Depends(get_provider_router),
 ):
-    body = await request.json()
+    policy = config.gateway.content_policy if config.gateway.enabled else GatewayContentPolicy()
+    custom_policy = policy != GatewayContentPolicy()
+    if custom_policy and pii_engine is None:
+        return openai_error("Privacy engine unavailable.", "server_error", 503)
+    try:
+        body = await request.json()
+    except (ValueError, RecursionError):
+        return openai_error("Request body must be valid JSON.", "invalid_request_error", 400)
+    if not isinstance(body, dict):
+        return openai_error("Request body must be a JSON object.", "invalid_request_error", 400)
     model = body.get("model")
+    if not isinstance(model, str) or not model:
+        return openai_error("model is required", "invalid_request_error", 400)
     messages = body.get("messages", [])
     stream = body.get("stream", False)
 
     error = validate_model(body, provider_router)
     if error is not None:
+        if policy.unknown_fields == "reject":
+            return openai_error("Unknown chat model.", "not_found_error", 404)
         return error
 
-    kwargs, error = forwarded_params(
-        body, ("model", "messages", "stream"), CHAT_PARAMS, config, model
-    )
+    handled = ("model", "messages", "stream")
+    if policy.unknown_fields == "reject" and body.keys() - CHAT_PARAMS - set(handled):
+        return openai_error(
+            "Gateway declined an unsupported chat field.", "invalid_request_error", 400
+        )
+    kwargs, error = forwarded_params(body, handled, CHAT_PARAMS, config, model)
     if error is not None:
         return error
 
     async def _anonymize() -> tuple[tuple[list, dict], Any]:
+        if custom_policy:
+            from privaite.gateway.chat_policy import check_chat_policy, scrub_chat
+
+            if policy.unknown_fields == "reject":
+                anon, anon_kwargs, mapping = await scrub_chat(pii_engine, body, kwargs, policy)
+                record_pii_stats(request, mapping)
+                return (anon, anon_kwargs), mapping
+            await check_chat_policy(pii_engine, body, policy)
         anon, mapping = await pii_engine.process_request(messages, kwargs)
         anon_kwargs = await _scrub_forwarded_fields(kwargs, pii_engine, mapping)
         record_pii_stats(request, mapping)

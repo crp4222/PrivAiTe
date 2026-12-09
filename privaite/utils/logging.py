@@ -40,6 +40,13 @@ class _PrivacySafeTextFormatter(logging.Formatter):
             record.exc_text = exc_text
 
 
+# Security events of the secure gateway profiles: the route and status of each
+# relayed request, admission refusals and rejected local keys. They are a
+# record, not diagnostics, so a quieter logging.level does not silence them.
+# Legacy mode writes nothing on these loggers.
+AUDIT_LOGGERS = ("privaite.gateway.audit", "privaite.gateway.access")
+
+
 def setup_logging(level: str = "info", fmt: str = "text") -> None:
     log_level = getattr(logging, level.upper(), logging.INFO)
 
@@ -57,3 +64,5 @@ def setup_logging(level: str = "info", fmt: str = "text") -> None:
     root.setLevel(log_level)
     root.addHandler(handler)
     root.propagate = False
+    for name in AUDIT_LOGGERS:
+        logging.getLogger(name).setLevel(logging.INFO)

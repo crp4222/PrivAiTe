@@ -1,43 +1,81 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette._utils import get_route_path
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
+from privaite.gateway.access import KEY_HEADER
 from privaite.gateway.protocols import GATEWAY_MODELS_PATH, GATEWAY_ROUTE_PATHS
+from privaite.pii.cache_scope import private_digest
 from privaite.utils.security import get_api_keys, verify_api_key
 
 _PUBLIC_PATHS = {"/health", "/ready", "/docs", "/openapi.json", "/redoc"}
+logger = logging.getLogger("privaite.gateway.access")
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         config = request.app.state.config
+        path = get_route_path(request.scope)
+
+        if config.gateway.enabled and (path in GATEWAY_ROUTE_PATHS or path == GATEWAY_MODELS_PATH):
+            if path == GATEWAY_MODELS_PATH and config.auth.enabled and _holds_privaite_key(request):
+                request.state.privaite_client = True
+                return await call_next(request)
+            request.state.gateway_relay = True
+            if config.gateway.mode == "enterprise":
+                keys = request.headers.getlist(KEY_HEADER)
+                registry = request.app.state.gateway_keys
+                principal = (
+                    registry.get(private_digest(b"gateway", keys[0].encode()))
+                    if len(keys) == 1
+                    else None
+                )
+                if principal is None:
+                    logger.info("gateway authentication rejected")
+                    return JSONResponse(
+                        {"error": {"message": "Invalid gateway credential", "type": "auth_error"}},
+                        status_code=401,
+                    )
+                # A local credential accidentally placed in a provider header
+                # must never travel with an otherwise correctly keyed request.
+                for header in ("authorization", "x-api-key"):
+                    for value in request.headers.getlist(header):
+                        scheme, _, credential = value.partition(" ")
+                        token = credential.strip() if scheme.lower() == "bearer" else value
+                        if private_digest(b"gateway", token.encode()) in registry or verify_api_key(
+                            token, get_api_keys()
+                        ):
+                            return JSONResponse(
+                                {
+                                    "error": {
+                                        "message": "Invalid upstream credential",
+                                        "type": "auth_error",
+                                    }
+                                },
+                                status_code=401,
+                            )
+                request.state.tenant_id = principal.identity
+                request.state.gateway_tenant = principal.tenant
+            elif config.pii.detection_cache.enabled or config.gateway.code_privacy:
+                bearer = request.headers.getlist("authorization")
+                keys = request.headers.getlist("x-api-key")
+                if len(bearer) <= 1 and len(keys) <= 1 and (any(bearer) or any(keys)):
+                    # Legacy/personal clients present only an upstream secret.
+                    # A session hint alone never grants cross-request reuse.
+                    request.state.tenant_id = private_digest(
+                        b"provider", (bearer or [""])[0].encode(), (keys or [""])[0].encode()
+                    )
+            return await call_next(request)
 
         if not config.auth.enabled:
             return await call_next(request)
 
-        if request.url.path in _PUBLIC_PATHS:
-            return await call_next(request)
-
-        # Gateway routes carry the CLIENT'S provider token (subscription or API
-        # key), which the gateway relays verbatim so the upstream authenticates
-        # the user; there is no PrivAiTe key in that Authorization header to
-        # verify. The paths are resolved from the protocol specs, and only
-        # bypassed when gateway mode is actually enabled (otherwise they do not
-        # exist and stay under the normal auth check).
-        if config.gateway.enabled and request.url.path in GATEWAY_ROUTE_PATHS:
-            return await call_next(request)
-
-        # GET /v1/models is shared: the core proxy lists its own aliases there,
-        # and Codex fetches its upstream catalog from the same path with its own
-        # provider token. In gateway mode the route decides, from this flag:
-        # a caller holding a valid PrivAiTe key gets PrivAiTe's list, and
-        # anyone else is relayed to the Responses upstream, which authenticates
-        # them. A valid PrivAiTe key is therefore never sent upstream.
-        if config.gateway.enabled and request.url.path == GATEWAY_MODELS_PATH:
-            request.state.privaite_client = _holds_privaite_key(request)
+        if path in _PUBLIC_PATHS:
             return await call_next(request)
 
         allowed_keys = get_api_keys()
@@ -76,6 +114,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 content={"error": {"message": "Invalid API key", "type": "auth_error"}},
             )
 
+        request.state.tenant_id = private_digest(b"core", token.encode())
         return await call_next(request)
 
 

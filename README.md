@@ -72,8 +72,8 @@ Then run `ANTHROPIC_BASE_URL=http://localhost:8400 claude`. Also set `pii.detect
 
 - **Measured, not promised.** Those numbers do not establish zero leaks on arbitrary agent traffic.
 - **It protects the egress, not the agent.** The CLI keeps the real values in its own context and local transcripts.
-- **The agent's own prompt is not scanned.** The `system` and `instructions` fields pass through as-is, and Claude Code puts your `CLAUDE.md` there.
-- **The gateway routes are open.** They accept a request that carries no `PRIVAITE_API_KEYS` value, and the server binds `0.0.0.0` by default with no rate limit: bind it to localhost or keep the port off untrusted networks.
+- **Agent prompts follow the gateway policy.** By default `system` and `instructions` pass through the block gate and retain their original text. The development branch can also pseudonymize them.
+- **Legacy gateway routes are open.** The development branch adds a loopback personal profile and a separately authenticated enterprise profile with quotas and credential-scoped caching. [Configuration and wire measurements](https://github.com/crp4222/PrivAiTe/blob/feat/agent-privacy-gateway/docs/gateway.md#access-profiles)
 
 ## What it does
 
@@ -110,7 +110,7 @@ PrivAiTe does **local pseudonymization**, not anonymization: the real-to-placeho
 - **Re-identification.** The surrounding text can stay identifying ("the CEO of `<ORG_1>` who resigned in March"), and the provider can correlate requests within a session.
 - **A compromised local machine.** The mapping and the raw text live in local memory.
 - **A model inventing a value** instead of copying a placeholder: nothing can be restored then.
-- **The agent itself, in gateway mode.** The CLI keeps the real values locally, and its own prompt is relayed unscanned.
+- **The agent itself, in gateway mode.** The CLI keeps the real values locally, and the default gateway policy relays its own prompt after the block check.
 
 For GDPR or HIPAA, treat this as pseudonymization plus transfer minimization; you remain the data controller. The full version, including what the optional detection cache keeps in memory: [docs/threat-model.md](https://github.com/crp4222/PrivAiTe/blob/main/docs/threat-model.md).
 

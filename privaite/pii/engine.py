@@ -121,6 +121,7 @@ class PIIEngine:
             DetectionCache(
                 config.detection_cache.max_entries,
                 config.detection_cache.ttl_seconds,
+                max_spans=config.detection_cache.max_spans,
             )
             if config.detection_cache.enabled
             else None
@@ -436,8 +437,11 @@ class PIIEngine:
                 hit = {e.entity_type for e in entities if e.entity_type in self._blocked}
                 if hit:
                     raise PIIBlockedError(hit)
-            return self.anonymizer.anonymize(text, entities, mapping)
-        except (PIIBlockedError, PIIProcessingError):
+            protected = self.anonymizer.anonymize(text, entities, mapping)
+            if mapping.code_policy is not None:
+                mapping.code_policy.check_syntax(text, protected)
+            return protected
+        except (PIIBlockedError, UnsupportedContentError, PIIProcessingError):
             raise
         except Exception:
             # The anonymizer receives raw text too, so it must not expose an

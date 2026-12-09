@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator, Iterable, Mapping
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
+from urllib.request import Request
 
 import httpx
 from fastapi.responses import JSONResponse
 
+from privaite.gateway.access import KEY_HEADER, SESSION_HEADER
 from privaite.utils.errors import openai_error
 
 logger = logging.getLogger("privaite.gateway.relay")
@@ -21,6 +24,13 @@ logger = logging.getLogger("privaite.gateway.relay")
 # Agent turns can run many minutes: no read timeout, only connection setup and
 # writes are bounded.
 UPSTREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0)
+
+# The secure profiles count a request against max_concurrent_requests until its
+# body is fully read, so a provider that goes silent forever would hold a slot
+# forever. The bound is how long the CLIs themselves wait (Claude Code gives a
+# request 600 s, Codex gives a silent stream 300 s): a model reasoning at high
+# effort sends nothing for minutes, and a shorter bound cut those turns off.
+SECURE_READ_TIMEOUT = 600.0
 
 # Never forwarded upstream, even if an operator lists them. httpx derives the
 # connection and payload ones from the request it actually sends. accept-encoding
@@ -38,6 +48,8 @@ _NEVER_FORWARD = frozenset(
         "transfer-encoding",
         "connection",
         "accept-encoding",
+        KEY_HEADER,
+        SESSION_HEADER,
     }
 )
 
@@ -55,8 +67,31 @@ _STRIP_RESPONSE_HEADERS = frozenset(
 )
 
 
-def create_gateway_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT, follow_redirects=False)
+class _NoCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie: Cookie, request: Request) -> bool:
+        return False
+
+
+def create_gateway_client(
+    *, secure: bool = False, read_timeout: float | None = None
+) -> httpx.AsyncClient:
+    """`read_timeout` is `gateway.upstream_read_timeout_seconds`: the longest
+    silence accepted from the provider. Unset, a secure profile uses
+    SECURE_READ_TIMEOUT and legacy mode waits without limit."""
+    if read_timeout is None and secure:
+        read_timeout = SECURE_READ_TIMEOUT
+    # A shared relay must never remember one caller's upstream Set-Cookie.
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(
+            connect=UPSTREAM_TIMEOUT.connect,
+            read=read_timeout,
+            write=UPSTREAM_TIMEOUT.write,
+            pool=UPSTREAM_TIMEOUT.pool,
+        ),
+        follow_redirects=False,
+        trust_env=not secure,
+        cookies=CookieJar(policy=_NoCookies()),
+    )
 
 
 def forward_request_headers(
@@ -100,6 +135,8 @@ async def send_upstream(
     headers: list[tuple[str, str]],
     content: bytes | None,
     method: str = "POST",
+    *,
+    secure: bool = False,
 ) -> httpx.Response | JSONResponse:
     """Send the request upstream, always in streaming mode: the caller decides
     from the response content type whether to buffer+restore or stream through.
@@ -108,12 +145,16 @@ async def send_upstream(
         method, url, params=query or None, headers=headers, content=content
     )
     try:
-        return await client.send(request, stream=True)
+        response = await client.send(request, stream=True)
+        if secure and response.is_redirect:
+            await response.aclose()
+            return openai_error("Gateway declined a provider redirect.", "provider_error", 502)
+        return response
     except httpx.TimeoutException:
-        logger.error("gateway upstream timed out: %s %s", method, url)
+        logger.error("gateway upstream timed out (%s)", method)
         return openai_error("Provider request timed out.", "timeout_error", 504, "timeout")
     except httpx.HTTPError:
-        logger.error("gateway upstream request failed: %s %s", method, url)
+        logger.error("gateway upstream request failed (%s)", method)
         return openai_error(
             "An error occurred with the provider.", "server_error", 502, "provider_error"
         )

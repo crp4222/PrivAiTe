@@ -15,12 +15,13 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from privaite.api.dependencies import get_config, get_pii_engine, record_pii_stats
 from privaite.api.pipeline import SSE_HEADERS, resolve_input
-from privaite.config.schema import GatewayUpstreamConfig, PrivAiTeConfig
+from privaite.config.schema import GatewayContentPolicy, GatewayUpstreamConfig, PrivAiTeConfig
 from privaite.gateway.protocols import ANTHROPIC_MESSAGES, OPENAI_RESPONSES, ProtocolSpec
 from privaite.gateway.relay import (
     forward_request_headers,
@@ -30,13 +31,36 @@ from privaite.gateway.relay import (
 )
 from privaite.gateway.restore import restore_sse_stream, restore_tree
 from privaite.gateway.scrub import scrub_anthropic_request, scrub_responses_request
+from privaite.gateway.tool_paths import ToolBoundary, read_bounded
 from privaite.pii.engine import PIIEngine
 from privaite.pii.mapping import PIIMapping
 from privaite.utils.errors import openai_error
 
 logger = logging.getLogger("privaite.gateway")
 
-ScrubFn = Callable[[PIIEngine, dict[str, Any]], Awaitable[tuple[dict[str, Any], PIIMapping]]]
+ScrubFn = Callable[
+    [PIIEngine, dict[str, Any], GatewayContentPolicy | None],
+    Awaitable[tuple[dict[str, Any], PIIMapping]],
+]
+
+_SECURE_HEADERS = (
+    "authorization",
+    "x-api-key",
+    "anthropic-version",
+    "anthropic-beta",
+    "openai-beta",
+    "chatgpt-account-id",
+    "accept",
+    "content-type",
+    "user-agent",
+)
+
+
+def _relay_headers(request: Request, upstream: GatewayUpstreamConfig) -> list[tuple[str, str]]:
+    allowed = upstream.forward_headers
+    if allowed is None and get_config(request).gateway.mode != "legacy":
+        allowed = list(_SECURE_HEADERS)
+    return forward_request_headers(request.headers, allowed)
 
 
 def build_gateway_router(config: PrivAiTeConfig) -> APIRouter | None:
@@ -79,6 +103,14 @@ async def _gateway_call(
 ) -> Response:
     config = get_config(request)
     engine = get_pii_engine(request)
+    policy = getattr(request.state, "content_policy", config.gateway.content_policy)
+    if engine is None and (
+        policy != GatewayContentPolicy()
+        or config.gateway.mode != "legacy"
+        or config.gateway.tool_paths
+        or config.gateway.code_privacy
+    ):
+        return openai_error("Privacy engine unavailable.", "server_error", 503)
     raw = await request.body()
     mapping: PIIMapping | None = None
     content = raw
@@ -87,14 +119,16 @@ async def _gateway_call(
     if config.pii.enabled and engine is not None:
         try:
             body = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             return openai_error("Request body must be valid JSON.", "invalid_request_error", 400)
         if not isinstance(body, dict):
             return openai_error("Request body must be a JSON object.", "invalid_request_error", 400)
         wants_stream = bool(body.get("stream"))
 
         async def _anonymize() -> tuple[dict[str, Any], PIIMapping]:
-            scrubbed, new_mapping = await scrub(engine, body)
+            scrubbed, new_mapping = await scrub(
+                engine, body, policy if policy != GatewayContentPolicy() else None
+            )
             record_pii_stats(request, new_mapping)
             return scrubbed, new_mapping
 
@@ -107,12 +141,49 @@ async def _gateway_call(
         content = json.dumps(payload, ensure_ascii=False).encode()
 
     url = upstream.base_url.rstrip("/") + upstream_path
-    headers = forward_request_headers(request.headers, upstream.forward_headers)
+    headers = _relay_headers(request, upstream)
     upstream_resp = await send_upstream(
-        request.app.state.gateway_client, url, request.url.query, headers, content
+        request.app.state.gateway_client,
+        url,
+        request.url.query,
+        headers,
+        content,
+        secure=config.gateway.mode != "legacy",
     )
     if isinstance(upstream_resp, JSONResponse):
         return upstream_resp
+
+    content_type = upstream_resp.headers.get("content-type", "")
+    is_stream = "text/event-stream" in content_type or (
+        wants_stream and upstream_resp.status_code == 200
+    )
+    if (
+        config.gateway.tool_paths
+        and upstream_resp.is_success
+        and upstream_path != "/messages/count_tokens"
+    ):
+        assert mapping is not None
+        boundary = ToolBoundary(config.gateway.tool_paths, mapping, spec)
+        try:
+            data = await read_bounded(upstream_resp, config.gateway.max_tool_response_bytes)
+            if is_stream:
+                data = boundary.sse_response(data)
+            else:
+                data = boundary.json_response(data)
+        except httpx.TimeoutException:
+            return openai_error("Provider request timed out.", "timeout_error", 504, "timeout")
+        except Exception:
+            logger.warning("gateway tool response withheld")
+            return openai_error(
+                "Gateway withheld an unverified tool response.", "provider_error", 502
+            )
+        # The body has been decoded by httpx. The replay must not reapply the
+        # upstream compression or reuse its original content length.
+        upstream_resp = httpx.Response(
+            upstream_resp.status_code,
+            content=data,
+            headers=relay_response_headers(upstream_resp.headers),
+        )
 
     do_restore = (
         engine is not None
@@ -123,7 +194,7 @@ async def _gateway_call(
     resp_headers = relay_response_headers(upstream_resp.headers)
     logger.info(
         "gateway %s -> %d (%s)",
-        request.url.path,
+        upstream_path,
         upstream_resp.status_code,
         "restore" if do_restore else "passthrough",
     )
@@ -140,11 +211,6 @@ async def _gateway_call(
     # text/event-stream content-type, and routing that into the JSON path would
     # relay it unrestored. Errors come back as JSON, so a non-200 always takes
     # the JSON path regardless of what was requested.
-    content_type = upstream_resp.headers.get("content-type", "")
-    is_stream = "text/event-stream" in content_type or (
-        wants_stream and upstream_resp.status_code == 200
-    )
-
     if is_stream:
         return StreamingResponse(
             restore_sse_stream(upstream_resp, engine, mapping, spec),
@@ -152,8 +218,14 @@ async def _gateway_call(
             headers={**resp_headers, **SSE_HEADERS},
         )
 
-    data = await upstream_resp.aread()
-    await upstream_resp.aclose()
+    try:
+        data = await upstream_resp.aread()
+    except httpx.TimeoutException:
+        return openai_error("Provider request timed out.", "timeout_error", 504, "timeout")
+    except httpx.HTTPError:
+        return openai_error("Provider response interrupted.", "provider_error", 502)
+    finally:
+        await upstream_resp.aclose()
     try:
         parsed = json.loads(data)
     except ValueError:
@@ -192,13 +264,19 @@ async def relay_models(request: Request) -> Response:
     config = get_config(request)
     upstream = config.gateway.openai_responses
     url = upstream.base_url.rstrip("/") + "/models"
-    headers = forward_request_headers(request.headers, upstream.forward_headers)
+    headers = _relay_headers(request, upstream)
     upstream_resp = await send_upstream(
-        request.app.state.gateway_client, url, request.url.query, headers, None, method="GET"
+        request.app.state.gateway_client,
+        url,
+        request.url.query,
+        headers,
+        None,
+        method="GET",
+        secure=config.gateway.mode != "legacy",
     )
     if isinstance(upstream_resp, JSONResponse):
         return upstream_resp
-    logger.info("gateway %s -> %d (passthrough)", request.url.path, upstream_resp.status_code)
+    logger.info("gateway /models -> %d (passthrough)", upstream_resp.status_code)
     return StreamingResponse(
         passthrough_stream(upstream_resp),
         status_code=upstream_resp.status_code,

@@ -56,6 +56,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+code = [
+    "tree-sitter==0.25.2",
+    "tree-sitter-python==0.25.0",
+    "tree-sitter-java==0.23.5",
+]
 # BERT NER detector (the `standard`/`full` presets). This is the only path that
 # needs torch; the default `onnx` preset runs on onnxruntime (a core dependency).
 ml = [
@@ -99,7 +104,7 @@ Changelog = "https://github.com/crp4222/PrivAiTe/blob/main/CHANGELOG.md"
 include = ["privaite*"]
 
 [build-system]
-requires = ["setuptools>=78.1.1"]
+requires = ["setuptools==82.0.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.ruff]

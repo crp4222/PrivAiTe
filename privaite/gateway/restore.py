@@ -56,17 +56,18 @@ def _restore_json_arguments(engine: PIIEngine, arguments: str, mapping: PIIMappi
     string. Plain substitution would splice a raw quote, backslash or newline
     from the original into a JSON string literal and the client's json.loads
     of the arguments would fail; restore on the parsed tree and re-encode
-    instead. When nothing changes (or the string is not JSON) the current
-    byte-identical passthrough is kept."""
-    plain = engine.restore_document(arguments, mapping)
-    if plain == arguments:
-        return arguments
+    instead. The parse comes first, never after a look for the placeholder in
+    the raw string: an encoder may spell it `\\u003cPERSON_1\\u003e` (Go does,
+    so Ollama's OpenAI-compatible routes do), which only the parsed value
+    shows. When nothing changes the provider's own bytes are kept."""
     try:
         parsed = json.loads(arguments)
-    except ValueError:
+    except (ValueError, RecursionError):
         # Not JSON: the plain string restore is all there is.
-        return plain
+        return engine.restore_document(arguments, mapping)
     restored = restore_tree(engine, parsed, mapping, frozenset())
+    if restored == parsed:
+        return arguments
     return json.dumps(restored, ensure_ascii=False)
 
 

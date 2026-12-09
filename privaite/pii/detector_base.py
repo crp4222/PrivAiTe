@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from privaite.pii.entity import PIIEntity
@@ -53,6 +53,25 @@ def chunk_text(text: str, max_chars: int = 1500, overlap: int = 200) -> list[tup
 NerResult = tuple[str, float, int, int, str]
 
 
+async def _window_predictions(
+    chunks: list[tuple[int, str]],
+    predict: Callable[[str], list[Any]],
+    predict_batch: Callable[[list[str]], list[list[Any]]] | None,
+    batch_size: int,
+) -> AsyncIterator[tuple[int, str, list[Any]]]:
+    for start in range(0, len(chunks), batch_size):
+        group = chunks[start : start + batch_size]
+        if predict_batch is None or len(group) == 1:
+            for offset, chunk in group:
+                yield offset, chunk, await asyncio.to_thread(predict, chunk)
+            continue
+        rows = await asyncio.to_thread(predict_batch, [chunk for _, chunk in group])
+        if len(rows) != len(group):
+            raise RuntimeError("Detector batch omitted a window")
+        for (offset, chunk), row in zip(group, rows, strict=True):
+            yield offset, chunk, row
+
+
 async def windowed_ner_detect(
     text: str,
     *,
@@ -62,6 +81,8 @@ async def windowed_ner_detect(
     score_threshold: float,
     source: str,
     max_chars: int = 1500,
+    batch_size: int = 1,
+    predict_batch: Callable[[list[str]], list[list[Any]]] | None = None,
 ) -> list[PIIEntity]:
     """Shared windowed detection loop for the ML NER detectors (BERT, GLiNER, the
     HF pipeline). Each has the same shape: window the text so a model that truncates
@@ -72,8 +93,10 @@ async def windowed_ner_detect(
     (label, score, start, end, span_text) or None to skip it."""
     entities: list[PIIEntity] = []
     seen: set[tuple[int, int, str]] = set()
-    for offset, chunk in chunk_text(text, max_chars=max_chars):
-        results = await asyncio.to_thread(predict, chunk)
+    chunks = chunk_text(text, max_chars=max_chars)
+    async for offset, chunk, results in _window_predictions(
+        chunks, predict, predict_batch, batch_size
+    ):
         for result in results:
             parsed = extract(result, chunk)
             if parsed is None:
@@ -151,6 +174,10 @@ class HFPipelineDetector(PIIDetector):
         return await windowed_ner_detect(
             text,
             predict=self._classifier,
+            batch_size=self.config.batch_size,
+            predict_batch=lambda chunks: self._classifier(
+                chunks, batch_size=self.config.batch_size
+            ),
             extract=hf_pipeline_extract,
             label_mapping=self.config.label_mapping,
             score_threshold=self.config.score_threshold,

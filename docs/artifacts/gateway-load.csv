@@ -1,0 +1,13 @@
+series,profile,preset,scope,cache,tenants,sessions,turns,provider_requests,bodies_with_marker,requests_with_local_headers,hits,misses,p50_ms,p95_ms,p99_ms,requests_per_second
+A,legacy,light,legacy,True,10,10,5,50,50,0,148,52,39.9,71.3,77.9,219.25
+A,enterprise,light,session,False,10,10,5,50,0,0,0,0,249.5,276.8,277.5,40.51
+A,enterprise,light,session,True,10,10,5,50,0,0,180,70,41.1,260.0,268.6,118.6
+B,legacy,light,legacy,True,10,10,5,50,50,0,148,52,177.7,214.6,249.8,52.59
+B,enterprise,light,session,False,10,10,5,50,0,0,0,0,922.0,1253.9,1259.6,10.64
+B,enterprise,light,session,True,10,10,5,50,0,0,180,70,179.5,652.7,722.6,35.89
+A,legacy,light,legacy,True,100,100,5,500,500,0,1498,502,412.0,478.0,482.3,237.53
+A,enterprise,light,session,False,100,100,5,500,0,0,0,0,2298.3,2865.8,2882.4,42.82
+A,enterprise,light,session,True,100,100,5,500,0,0,1800,700,460.1,1826.6,1917.5,133.27
+B,legacy,light,legacy,True,100,100,5,500,500,0,1498,502,1796.2,1921.9,1956.6,54.45
+B,enterprise,light,session,False,100,100,5,500,0,0,0,0,9538.7,12639.4,12671.1,10.59
+B,enterprise,light,session,True,100,100,5,500,0,0,1800,700,1848.2,5786.0,6145.4,36.78

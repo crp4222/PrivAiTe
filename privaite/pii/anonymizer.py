@@ -47,6 +47,9 @@ class Anonymizer:
         spans: list[tuple[int, int, PIIEntity | str]] = [(e.start, e.end, e) for e in entities]
         spans.extend(shielded)
 
+        identifiers = (
+            mapping.code_policy.identifiers(text, entities) if mapping.code_policy else set()
+        )
         for start, end, item in sorted(spans, key=lambda span: span[0], reverse=True):
             if isinstance(item, str):
                 text = text[:start] + item + text[end:]
@@ -63,7 +66,12 @@ class Anonymizer:
                 if existing_fake:
                     fake = existing_fake
                 else:
-                    fake = self._make_placeholder(entity.entity_type, original, mapping)
+                    fake = self._make_placeholder(
+                        entity.entity_type,
+                        original,
+                        mapping,
+                        identifier=(start, end) in identifiers,
+                    )
                     mapping.add(original, fake, entity.entity_type)
 
             text = text[: entity.start] + fake + text[entity.end :]
@@ -112,7 +120,9 @@ class Anonymizer:
         override = self.config.entity_overrides.get(entity_type)
         return override.method if override else self.config.method
 
-    def _make_placeholder(self, entity_type: str, original: str, mapping: PIIMapping) -> str:
+    def _make_placeholder(
+        self, entity_type: str, original: str, mapping: PIIMapping, *, identifier: bool = False
+    ) -> str:
         override = self.config.entity_overrides.get(entity_type)
         method = override.method if override else self.config.method
         masking_char = override.masking_char if override else "*"
@@ -121,6 +131,17 @@ class Anonymizer:
             return masking_char * len(original)
         if method == "redact":
             return f"[{entity_type}]"
+        if mapping.code_policy is not None:
+            for variant in range(11):
+                candidate = mapping.code_policy.alias(
+                    original, "CODE_IDENTIFIER" if identifier else entity_type, variant
+                )
+                if candidate is None:
+                    break
+                if candidate != original and not mapping.is_taken(candidate):
+                    return candidate
+            else:
+                raise FakeReplacementExhaustedError(entity_type)
         if method == "fake_replacement":
             fake = self.generator.generate(entity_type, original)
             retries = 0

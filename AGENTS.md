@@ -123,8 +123,8 @@ gate) is NOT automatically true here. Check both.
   just a string); an Anthropic block type this build does not know is scanned
   through an allowlist of plaintext field names, never relayed raw. Relayed
   byte-for-byte: `thinking`/`redacted_thinking`, binary and opaque payloads,
-  and the Responses opaque item types. The agent's own prompt (`system`,
-  `instructions`) is the one field read but not rewritten: it goes through
+  and the Responses opaque item types. Under the default field policy the agent's own prompt (`system`,
+  `instructions`) is read without being rewritten: it goes through
   `PIIEngine.gate_document`, so `block_entities` still rejects the request while
   the prompt reaches the provider verbatim. The exact frozensets are documented
   in `docs/gateway.md` and pinned by `tests/test_gateway/test_gateway_docs.py`:
@@ -134,20 +134,27 @@ gate) is NOT automatically true here. Check both.
   the protocol's `skip_restore_types` (thinking, encrypted reasoning/compaction),
   and an `arguments` string is restored on its PARSED tree and re-encoded, never
   by plain substitution (splicing a raw quote/backslash/newline back into a JSON
-  string literal breaks the client's `json.loads`).
+  string literal breaks the client's `json.loads`). The parse comes first, never
+  after a search for the placeholder in the raw string: a Go encoder (Ollama's
+  OpenAI-compatible routes) writes it `\u003cPERSON_1\u003e`, which only the
+  parsed value shows. That shortcut left every tool call of such a session on
+  the placeholder.
 - **A separate SSE restorer** lives here too (`_SSERestorer`), driven by the
   declarative event plans in `gateway/protocols.py`: one `StreamingDeAnonymizer`
   per text channel so a placeholder split across two events still restores, a
   flush at channel end and at `[DONE]` so held-back text is never dropped, and
   `json_escaped_mapping` on JSON-fragment channels (streamed tool arguments) so
   the spliced original stays a valid piece of the JSON string literal it lands
-  in. Upstream framing (event names, comments, `[DONE]`) is preserved verbatim.
+  in. A buffer built on that mapping (`StreamingDeAnonymizer`, shared with the
+  core streaming handler and the LiteLLM guardrail) matches a fake through its
+  optional JSON escapes and relays what it does not restore in the provider's
+  own spelling; a text channel never reads an escape. Upstream framing (event
+  names, comments, `[DONE]`) is preserved verbatim.
 - **Relay (`gateway/relay.py`)**: `accept-encoding` is never forwarded (the
   proxy must be able to decode what comes back), duplicate header names are
   relayed verbatim as a list of pairs, an upstream timeout maps to 504 and a
   transport failure to 502.
-- **Auth**: gateway paths are deliberately skipped by `AuthMiddleware` when
-  gateway mode is on (the only credential in the request is the client's own
+- **Auth**: legacy native gateway paths skip local credentials (the only credential in the request is the client's own
   upstream token). With the default `server.host: 0.0.0.0` and no rate limit,
   an exposed port plus gateway mode is an open endpoint. Documented in
   `docs/gateway.md`; do not "fix" it silently in either direction.
@@ -156,6 +163,19 @@ gate) is NOT automatically true here. Check both.
   PrivAiTe's list to that caller and relays everyone else to the Responses
   upstream (Codex needs its upstream catalog). A valid PrivAiTe key never
   leaves; with auth disabled the route always relays.
+
+- **Development profiles** in `docs/gateway.md`: enterprise authenticates the local
+  header before reading the body. Both local headers must stay off the upstream
+  request. Strict adapters reject unknown protocol shapes and preserve the
+  configured decision for signed content. The strict chat map (`_CHAT` in
+  `gateway/chat_policy.py`) covers every `CHAT_PARAMS` key, or a documented
+  parameter is refused as unknown. Cache hits require the same credential
+  and policy (with core auth off, the core endpoints are one partition; a native
+  request without a credential never shares one). Session and tool-result scopes
+  share bounded span metadata only. Guarded tool responses are withheld until
+  each path is verified, including SSE: only events that carry no action pass
+  unverified. `code_privacy` parses only a fence a value was replaced in, since
+  the history is resent every turn and an untouched block must never reject it.
 
 ## Streaming handler (`privaite/streaming/handler.py`)
 

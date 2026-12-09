@@ -1,5 +1,10 @@
+import itertools
+import json
+
+import pytest
+
 from privaite.pii.mapping import PIIMapping
-from privaite.streaming.buffer import StreamingDeAnonymizer
+from privaite.streaming.buffer import StreamingDeAnonymizer, json_escaped_mapping
 
 
 def _make_deanon(*pairs: tuple[str, str, str]) -> StreamingDeAnonymizer:
@@ -125,3 +130,95 @@ def test_swapped_literal_restores_to_itself_without_chaining():
     out = d.feed("<PERSON_1") + d.feed("0> and <PERSON_9>") + d.flush()
 
     assert out == "<PERSON_9> and Marie Dupont"
+
+
+# ---------------------------------------------------------------------------
+# JSON source text (streamed tool-call arguments): escaped spellings
+# ---------------------------------------------------------------------------
+
+MAIL = "marie.dupont@example.org"
+
+
+def _json_deanon(*pairs: tuple[str, str, str]) -> StreamingDeAnonymizer:
+    mapping = PIIMapping()
+    for original, fake, etype in pairs:
+        mapping.add(original, fake, etype)
+    return StreamingDeAnonymizer(json_escaped_mapping(mapping))
+
+
+def _every_cut(source: str, pieces: int = 3):
+    """Every way to cut `source` into at most `pieces` fragments."""
+    for count in range(pieces):
+        for cuts in itertools.combinations(range(1, len(source)), count):
+            yield [source[a:b] for a, b in zip((0, *cuts), (*cuts, len(source)))]
+
+
+def _restore(deanon: StreamingDeAnonymizer, fragments: list[str]) -> str:
+    return "".join(deanon.feed(fragment) for fragment in fragments) + deanon.flush()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Go's encoder, so Ollama's OpenAI-compatible routes: captured as is.
+        '{"to": "\\u003cEMAIL_ADDRESS_1\\u003e"}',
+        # The same escapes with upper-case digits.
+        '{"to": "\\u003CEMAIL_ADDRESS_1\\u003E"}',
+        # JSON lets an encoder escape any character it likes.
+        '{"to": "\\u003cEMAIL\\u005fADDRESS\\u005F1>"}',
+        '{"to": "<EMAIL_ADDRESS_1>"}',
+    ],
+)
+def test_json_source_restores_a_placeholder_however_it_is_spelled(source):
+    assert json.loads(source) == {"to": "<EMAIL_ADDRESS_1>"}
+    for fragments in _every_cut(source):
+        deanon = _json_deanon((MAIL, "<EMAIL_ADDRESS_1>", "EMAIL_ADDRESS"))
+        assert _restore(deanon, fragments) == '{"to": "marie.dupont@example.org"}', fragments
+
+
+def test_json_source_restores_fakes_an_encoder_escaped():
+    # fake_replacement fakes are ordinary values: an encoder that escapes
+    # non-ASCII characters, or "/", respells them too.
+    pairs = (
+        ("Marie Dupont", "Élodie Martin", "PERSON"),
+        ("https://real.example/x", "https://fake.example/y", "URL"),
+    )
+    source = '{"name": "\\u00c9lodie Martin", "url": "https:\\/\\/fake.example\\/y"}'
+    for fragments in _every_cut(source, pieces=2):
+        out = _restore(_json_deanon(*pairs), fragments)
+        assert json.loads(out) == {"name": "Marie Dupont", "url": "https://real.example/x"}
+
+
+def test_json_source_restored_value_stays_a_valid_string_literal():
+    original = '12 "B" Street\\Unit 7\nParis'
+    source = '{"to": "\\u003cLOCATION_1\\u003e", "urgent": true}'
+    for fragments in _every_cut(source, pieces=2):
+        out = _restore(_json_deanon((original, "<LOCATION_1>", "LOCATION")), fragments)
+        assert json.loads(out) == {"to": original, "urgent": True}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # A literal backslash followed by u003c is text, not the placeholder.
+        '{"text": "\\\\u003cEMAIL_ADDRESS_1\\\\u003e"}',
+        # Escapes that respell nothing a fake holds keep the provider's spelling.
+        '{"text": "a \\u003c b \\u0026 c\\/d \\u00e9"}',
+        # What a JSON string cannot do without stays escaped.
+        '{"text": "line\\nbreak \\"quoted\\" back\\\\slash \\u0000 \\u001f \\u0022 \\u005c"}',
+        '{"text": "\\ud83d\\ude00 \\u003cEMAIL_ADDRESS_2\\u003e"}',
+        # Not JSON at all, down to an escape the stream ends in the middle of.
+        "not json \\u00zz \\x \\u003",
+    ],
+)
+def test_json_source_relays_what_it_does_not_restore_byte_for_byte(source):
+    for fragments in _every_cut(source):
+        deanon = _json_deanon((MAIL, "<EMAIL_ADDRESS_1>", "EMAIL_ADDRESS"))
+        assert _restore(deanon, fragments) == source, fragments
+
+
+def test_text_channel_does_not_read_json_escapes():
+    # Assistant text is not JSON source: there a backslash-u is six characters.
+    deanon = _make_deanon((MAIL, "<EMAIL_ADDRESS_1>", "EMAIL_ADDRESS"))
+    text = "write \\u003cEMAIL_ADDRESS_1\\u003e or <EMAIL_ADDRESS_1>"
+    assert deanon.feed(text) + deanon.flush() == f"write \\u003cEMAIL_ADDRESS_1\\u003e or {MAIL}"

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from privaite.gateway.code_privacy import CodePrivacy
 
 # The shape of an issued numbered placeholder (<PERSON_1>, <EMAIL_ADDRESS_12>).
 # The type part is loose on purpose (any run without brackets): a custom entity
@@ -23,6 +27,7 @@ class PIIMapping:
     # fixture, a template variable, or a planted "?to=<EMAIL_ADDRESS_1>").
     _reserved: set[str] = field(default_factory=set)
     _known: dict[str, str] = field(default_factory=dict)
+    code_policy: CodePrivacy | None = field(default=None, repr=False)
 
     def add(self, original: str, fake: str, entity_type: str) -> None:
         self._original_to_fake[original] = fake
@@ -49,7 +54,9 @@ class PIIMapping:
         self._original_to_fake[literal] = fake
         self._fake_to_original[fake] = literal
 
-    def reserve(self, value: Any, _seen: set[int] | None = None) -> None:
+    def reserve(
+        self, value: Any, _seen: set[int] | None = None, *, _arguments: bool = True
+    ) -> None:
         """Reserve every placeholder-shaped string in value (a string or a
         JSON-like tree, dict keys included) so no placeholder issued for this
         request can equal it. Read only: value is not modified. An in-process
@@ -57,6 +64,8 @@ class PIIMapping:
         hold a container twice or reference itself: each is walked once."""
         if isinstance(value, str):
             self._reserved.update(m.group(0) for m in PLACEHOLDER_LITERAL.finditer(value))
+            if self.code_policy is not None:
+                self._reserved.update(self.code_policy.tokens(value))
             return
         if not isinstance(value, (dict, list, tuple)):
             return
@@ -66,13 +75,31 @@ class PIIMapping:
         seen.add(id(value))
         if isinstance(value, dict):
             for key, item in value.items():
-                self.reserve(key, seen)
-                self.reserve(item, seen)
+                self.reserve(key, seen, _arguments=_arguments)
+                self.reserve(item, seen, _arguments=_arguments)
+                # JSON arguments can encode the brackets or alias letters as
+                # Unicode escapes. Reserve their decoded literals before an
+                # earlier message gets to issue a colliding placeholder.
+                if (
+                    _arguments
+                    and key in ("arguments", "x-codex-turn-metadata")
+                    and isinstance(item, str)
+                    and "\\" in item
+                ):
+                    try:
+                        decoded = json.loads(item)
+                    except ValueError:
+                        continue
+                    self.reserve(decoded, _arguments=False)
         else:
             for item in value:
-                self.reserve(item, seen)
+                self.reserve(item, seen, _arguments=_arguments)
 
     def is_taken(self, fake: str) -> bool:
+        if self.code_policy is not None and any(
+            token in self._reserved for token in self.code_policy.tokens(fake)
+        ):
+            return True
         return fake in self._reserved or fake in self._fake_to_original
 
     def next_index(self, entity_type: str) -> int:

@@ -7,6 +7,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 
+from privaite.pii.cache_scope import detection_namespace
 from privaite.pii.entity import PIIEntity
 
 # One cached detection span: (start, end, entity_type, score, source).
@@ -74,17 +75,21 @@ class DetectionCache:
         ttl_seconds: float,
         *,
         time_fn: Callable[[], float] = time.monotonic,
+        max_spans: int = 65536,
     ) -> None:
         if max_entries < 1:
             raise ValueError("detection cache max_entries must be >= 1")
         if ttl_seconds <= 0:
             raise ValueError("detection cache ttl_seconds must be > 0")
         self._max_entries = max_entries
+        self._max_spans = max_spans
+        self._spans = 0
         self._ttl = float(ttl_seconds)
         self._time = time_fn
         self._salt = os.urandom(16)
         self._lock = threading.Lock()
         self._entries: OrderedDict[bytes, tuple[float, CachedDetection]] = OrderedDict()
+        self._written: OrderedDict[bytes, None] = OrderedDict()
         self.hits = 0
         self.misses = 0
 
@@ -94,6 +99,7 @@ class DetectionCache:
 
     def key(self, text: str, language: str, fingerprint: bytes) -> bytes:
         digest = hashlib.blake2b(key=self._salt, digest_size=32)
+        digest.update(detection_namespace())
         digest.update(fingerprint)
         digest.update(b"\x00")
         digest.update(language.encode("utf-8"))
@@ -118,7 +124,7 @@ class DetectionCache:
                 return None
             stored_at, detection = entry
             if now - stored_at > self._ttl:
-                del self._entries[key]
+                self._remove(key)
                 self.misses += 1
                 return None
             self._entries.move_to_end(key)
@@ -126,28 +132,36 @@ class DetectionCache:
             return detection
 
     def put(self, key: bytes, detection: CachedDetection) -> None:
-        now = self._time()
         with self._lock:
+            now = self._time()
             self._purge_expired(now)
+            if key in self._entries:
+                self._remove(key)
+            size = sum(map(len, detection))
+            if size > self._max_spans:
+                return
+            self._spans += size
             self._entries[key] = (now, detection)
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+            self._written[key] = None
+            while len(self._entries) > self._max_entries or self._spans > self._max_spans:
+                self._remove(next(iter(self._entries)))
+
+    def _remove(self, key: bytes) -> None:
+        _, old = self._entries.pop(key)
+        self._spans -= sum(map(len, old))
+        del self._written[key]
 
     def _purge_expired(self, now: float) -> None:
-        """Eager TTL sweep, called under the lock on every write. Expired
-        metadata must not reside in memory until its exact key happens to be
-        looked up again: the documented residency bound (README threat model,
-        docs/configuration.md) depends on this. Cost is one pass over at most
-        max_entries timestamps, orders of magnitude cheaper than the detector
-        run every put() follows. The order of the entry map is by last access,
-        not by age, so a partial scan could not prove completeness."""
-        expired = [
-            key for key, (stored_at, _) in self._entries.items() if now - stored_at > self._ttl
-        ]
-        for key in expired:
-            del self._entries[key]
+        # Reads only change LRU order. In write order all expired entries
+        # form a prefix, so an insertion need not scan the whole cache.
+        while self._written:
+            oldest = next(iter(self._written))
+            if now - self._entries[oldest][0] <= self._ttl:
+                return
+            self._remove(oldest)
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._written.clear()
+            self._spans = 0

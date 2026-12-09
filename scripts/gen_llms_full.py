@@ -36,6 +36,7 @@ SOURCES = (
     "docs/threat-model.md",
     "docs/comparison.md",
     "docs/gateway.md",
+    "docs/gateway-evaluation.md",
     "docs/agent-leak-measurement.md",
 )
 
