@@ -625,6 +625,53 @@ async def test_security_events_are_written_whatever_the_log_level(monkeypatch):
     assert seen[1][1].startswith("gateway route=/v1/responses status=200 elapsed_ms=")
 
 
+@pytest.mark.parametrize(
+    ("path", "field", "wrap"),
+    [
+        ("/v1/messages", "system", lambda text: text),
+        (
+            "/v1/messages",
+            "system",
+            lambda text: [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}],
+        ),
+        ("/v1/responses", "instructions", lambda text: text),
+    ],
+)
+async def test_a_sanitized_agent_prompt_is_identical_from_turn_to_turn(path, field, wrap):
+    """An agent with a memory file resends it in its prompt on every request
+    (#53). The provider caches that prefix by content: the placeholders in it
+    must not move when later messages bring other people and addresses."""
+    from tests.test_gateway.conftest import FakeDetector
+
+    terms = {
+        NAME: "PERSON",
+        MAIL: "EMAIL_ADDRESS",
+        "Paul Martin": "PERSON",
+        "paul@acme.com": "EMAIL_ADDRESS",
+    }
+    memory = f"Memory: the user is {NAME} ({MAIL})."
+    turns = [
+        ["hello"],
+        ["hello", "write to Paul Martin at paul@acme.com"],
+        [f"Paul Martin asked about {NAME}", "and paul@acme.com again"],
+    ]
+    app, up = make_gateway_app(
+        detector=FakeDetector(terms),
+        gateway_options={"content_policy": {"system": "sanitize", "instructions": "sanitize"}},
+    )
+    sent = []
+    async with client(app) as c:
+        for texts in turns:
+            messages = [{"role": "user", "content": text} for text in texts]
+            body = {field: wrap(memory), "messages" if field == "system" else "input": messages}
+            if field == "system":
+                body.update(model="claude", max_tokens=16)
+            assert (await c.post(path, json=body)).status_code == 200
+            sent.append(up.sent_json()[field])
+    assert sent[0] == sent[1] == sent[2]
+    assert NAME not in str(sent[0]) and MAIL not in str(sent[0])
+
+
 def test_safe_bind_override_and_socket_permissions(tmp_path):
     from privaite.gateway.network import check_listener, check_socket
 
