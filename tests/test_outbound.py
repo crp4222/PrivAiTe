@@ -10,6 +10,7 @@ request data. All of it contradicted "only your provider request leaves".
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -181,6 +182,38 @@ async def test_a_moving_tokenizer_revision_still_asks_the_hub(monkeypatch, tmp_p
     await detector_onnx.OnnxPrivacyFilterDetector(config).initialize()
 
     assert [c.get("local_files_only", False) for c in calls] == [False]
+
+
+@pytest.mark.asyncio
+async def test_the_tokenizer_uses_the_configured_cache_dir(monkeypatch, tmp_path) -> None:
+    calls = _tokenizer_calls(monkeypatch, tmp_path, cached=False)
+
+    config = OnnxDetectorConfig(cache_dir=str(tmp_path))
+    await detector_onnx.OnnxPrivacyFilterDetector(config).initialize()
+
+    assert [c.get("cache_dir") for c in calls] == [str(tmp_path), str(tmp_path)]
+
+
+@pytest.mark.asyncio
+async def test_a_tokenizer_fallback_to_the_hub_is_logged(monkeypatch, tmp_path, caplog) -> None:
+    calls = _tokenizer_calls(monkeypatch, tmp_path, cached=False)
+
+    with caplog.at_level(logging.WARNING, logger="privaite.pii.detector_onnx"):
+        await detector_onnx.OnnxPrivacyFilterDetector(OnnxDetectorConfig()).initialize()
+
+    assert len(calls) == 2
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len([m for m in warned if "Tokenizer" in m]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cached_tokenizer_logs_no_fallback_warning(monkeypatch, tmp_path, caplog) -> None:
+    _tokenizer_calls(monkeypatch, tmp_path, cached=True)
+
+    with caplog.at_level(logging.WARNING, logger="privaite.pii.detector_onnx"):
+        await detector_onnx.OnnxPrivacyFilterDetector(OnnxDetectorConfig()).initialize()
+
+    assert not [r for r in caplog.records if "Tokenizer" in r.getMessage()]
 
 
 @pytest.mark.asyncio

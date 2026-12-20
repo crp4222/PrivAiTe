@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- The ONNX detector looks up its tokenizer in `pii.detectors.onnx.cache_dir`
+  too, not only the model. With a custom `cache_dir`, the tokenizer was
+  searched in the default Hugging Face cache, missed, and fetched from the
+  Hub, so an offline host failed to start. A tokenizer missing from the cache
+  is now logged as a warning before the Hub is asked
+  ([#56](https://github.com/crp4222/PrivAiTe/issues/56)).
+
 ## [0.8.5] - 2026-12-06
 
 ### Changed

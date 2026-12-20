@@ -500,6 +500,7 @@ class OnnxPrivacyFilterDetector(PIIDetector):
         kwargs = {
             "revision": self.config.revision,
             "trust_remote_code": self.config.trust_remote_code,
+            "cache_dir": self.config.cache_dir,
         }
         if self.config.revision and _COMMIT_HASH.fullmatch(self.config.revision):
             try:
@@ -507,7 +508,12 @@ class OnnxPrivacyFilterDetector(PIIDetector):
                     self.config.model_name, local_files_only=True, **kwargs
                 )
             except OSError:
-                pass
+                logger.warning(
+                    "Tokenizer for %s (revision %s) is not in %s; asking the Hub",
+                    self.config.model_name,
+                    self.config.revision,
+                    self.config.cache_dir or "the default Hugging Face cache",
+                )
         return auto_tokenizer.from_pretrained(self.config.model_name, **kwargs)
 
     def _log_session_providers(self, requested: list[str]) -> None:
