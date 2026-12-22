@@ -10,6 +10,7 @@ request data. All of it contradicted "only your provider request leaves".
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -139,7 +140,9 @@ def test_a_moving_revision_still_asks_the_hub(monkeypatch, tmp_path) -> None:
     assert downloaded == ["onnx/model_q4.onnx", "onnx/model_q4.onnx_data"]
 
 
-def _tokenizer_calls(monkeypatch, tmp_path, cached: bool) -> list[dict]:
+def _tokenizer_calls(
+    monkeypatch, tmp_path, cached: bool, default_cache_only: bool = False
+) -> list[dict]:
     _fake_runtime(monkeypatch, tmp_path, ["CPUExecutionProvider"])
     calls: list[dict] = []
 
@@ -147,7 +150,8 @@ def _tokenizer_calls(monkeypatch, tmp_path, cached: bool) -> list[dict]:
         @staticmethod
         def from_pretrained(model_name, **kwargs):
             calls.append(kwargs)
-            if kwargs.get("local_files_only") and not cached:
+            in_cache = cached and not (default_cache_only and kwargs.get("cache_dir"))
+            if kwargs.get("local_files_only") and not in_cache:
                 raise OSError("not in the cache")
             return types.SimpleNamespace(num_special_tokens_to_add=lambda: 0)
 
@@ -181,6 +185,53 @@ async def test_a_moving_tokenizer_revision_still_asks_the_hub(monkeypatch, tmp_p
     await detector_onnx.OnnxPrivacyFilterDetector(config).initialize()
 
     assert [c.get("local_files_only", False) for c in calls] == [False]
+
+
+@pytest.mark.asyncio
+async def test_the_tokenizer_uses_the_configured_cache_dir(monkeypatch, tmp_path) -> None:
+    calls = _tokenizer_calls(monkeypatch, tmp_path, cached=False)
+
+    config = OnnxDetectorConfig(cache_dir=str(tmp_path))
+    await detector_onnx.OnnxPrivacyFilterDetector(config).initialize()
+
+    assert [c.get("cache_dir") for c in calls] == [str(tmp_path), None, str(tmp_path)]
+
+
+@pytest.mark.asyncio
+async def test_a_tokenizer_fallback_to_the_hub_is_logged(monkeypatch, tmp_path, caplog) -> None:
+    calls = _tokenizer_calls(monkeypatch, tmp_path, cached=False)
+
+    with caplog.at_level(logging.WARNING, logger="privaite.pii.detector_onnx"):
+        await detector_onnx.OnnxPrivacyFilterDetector(OnnxDetectorConfig()).initialize()
+
+    assert len(calls) == 2
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len([m for m in warned if "Tokenizer" in m]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cached_tokenizer_logs_no_fallback_warning(monkeypatch, tmp_path, caplog) -> None:
+    _tokenizer_calls(monkeypatch, tmp_path, cached=True)
+
+    with caplog.at_level(logging.WARNING, logger="privaite.pii.detector_onnx"):
+        await detector_onnx.OnnxPrivacyFilterDetector(OnnxDetectorConfig()).initialize()
+
+    assert not [r for r in caplog.records if "Tokenizer" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_a_tokenizer_in_the_default_cache_is_found(monkeypatch, tmp_path, caplog) -> None:
+    calls = _tokenizer_calls(monkeypatch, tmp_path, cached=True, default_cache_only=True)
+
+    config = OnnxDetectorConfig(cache_dir=str(tmp_path))
+    with caplog.at_level(logging.WARNING, logger="privaite.pii.detector_onnx"):
+        await detector_onnx.OnnxPrivacyFilterDetector(config).initialize()
+
+    assert [(c.get("cache_dir"), c.get("local_files_only")) for c in calls] == [
+        (str(tmp_path), True),
+        (None, True),
+    ]
+    assert not [r for r in caplog.records if "Tokenizer" in r.getMessage()]
 
 
 @pytest.mark.asyncio

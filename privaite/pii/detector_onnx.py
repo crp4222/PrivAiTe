@@ -500,14 +500,30 @@ class OnnxPrivacyFilterDetector(PIIDetector):
         kwargs = {
             "revision": self.config.revision,
             "trust_remote_code": self.config.trust_remote_code,
+            "cache_dir": self.config.cache_dir,
         }
         if self.config.revision and _COMMIT_HASH.fullmatch(self.config.revision):
-            try:
-                return auto_tokenizer.from_pretrained(
-                    self.config.model_name, local_files_only=True, **kwargs
-                )
-            except OSError:
-                pass
+            # The configured cache first, then the default one: up to 0.8.5 the
+            # tokenizer was fetched into the default cache even with a custom
+            # cache_dir, and those hosts must keep starting offline.
+            caches: list[str | None] = (
+                [self.config.cache_dir, None] if self.config.cache_dir else [None]
+            )
+            for cache_dir in caches:
+                try:
+                    return auto_tokenizer.from_pretrained(
+                        self.config.model_name,
+                        local_files_only=True,
+                        **{**kwargs, "cache_dir": cache_dir},
+                    )
+                except OSError:
+                    pass
+            logger.warning(
+                "Tokenizer for %s (revision %s) is not in %s; asking the Hub",
+                self.config.model_name,
+                self.config.revision,
+                " or ".join(c or "the default Hugging Face cache" for c in caches),
+            )
         return auto_tokenizer.from_pretrained(self.config.model_name, **kwargs)
 
     def _log_session_providers(self, requested: list[str]) -> None:
