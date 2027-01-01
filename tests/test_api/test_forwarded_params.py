@@ -248,6 +248,20 @@ async def test_unsupported_reasoning_controls_follow_drop_params(capture, drop_p
 
 
 @pytest.mark.asyncio
+async def test_a_drop_params_that_is_not_a_boolean_drops_nothing(capture):
+    provider = _provider("m", capture.base_url)
+    provider.litellm_params.drop_params = "maybe"
+    thinking = {"type": "enabled", "budget_tokens": 1024}
+    response = await _post(
+        _make_app(provider),
+        "/v1/chat/completions",
+        {"model": "m", "messages": [{"role": "user", "content": "hi"}], "thinking": thinking},
+    )
+    assert response.status_code == 200, response.text
+    assert json.loads(capture.bodies[-1])["thinking"] == thinking
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("model", ["m", "gpt-4o"])
 async def test_operator_reasoning_options_take_precedence(capture, model):
     provider = _provider(model, capture.base_url)
@@ -295,6 +309,29 @@ async def test_reasoning_preserves_control_values_but_scrubs_other_text(capture)
         "note": "<LOCATION_1>",
     }
     assert wire["thinking"]["extension"]["summary"] == "<EMAIL_ADDRESS_1>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"thinking": {"type": "auto"}},  # Doubao's default mode
+        {"reasoning": {"generate_summary": "auto"}},  # OpenAI's older name of summary
+        {"reasoning": {"effort": "auto", "summary": "auto"}},
+    ],
+)
+async def test_auto_is_a_control_value_not_a_place(capture, options):
+    # The light preset's French model labels "auto" LOCATION.
+    app = _make_app(_provider("m", capture.base_url))
+    app.state.pii_engine.detectors = [FakeDetector({"auto": "LOCATION"})]
+    response = await _post(
+        app,
+        "/v1/chat/completions",
+        {"model": "m", "messages": [{"role": "user", "content": "hi"}], **options},
+    )
+    assert response.status_code == 200, response.text
+    wire = json.loads(capture.bodies[-1])
+    assert {key: wire[key] for key in options} == options
 
 
 @pytest.mark.asyncio
