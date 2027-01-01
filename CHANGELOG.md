@@ -4,12 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.8.7] - 2027-01-01
 
 ### Fixed
 - Chat Completions accepts OpenRouter-style `reasoning` and preserves `thinking` on
   OpenAI-compatible upstreams. Known reasoning controls and operator overrides are
-  preserved, and LiteLLM still handles `reasoning_effort` and `drop_params`.
+  preserved, and LiteLLM still handles `reasoning_effort` and `drop_params`
+  ([#58](https://github.com/crp4222/PrivAiTe/pull/58), by @danielabelski).
 
 ## [0.8.6] - 2026-12-22
 
