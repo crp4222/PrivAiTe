@@ -224,6 +224,80 @@ async def test_openai_parameters_still_reach_the_provider(capture):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, True, "true "])
+async def test_unsupported_reasoning_controls_follow_drop_params(capture, drop_params):
+    provider = _provider("gpt-4o", capture.base_url)
+    provider.litellm_params.drop_params = drop_params
+    response = await _post(
+        _make_app(provider),
+        "/v1/chat/completions",
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            **({"reasoning_effort": "high"} if drop_params else {}),
+        },
+    )
+    assert response.status_code == 200, response.text
+    wire = json.loads(capture.bodies[-1])
+    if drop_params:
+        assert "thinking" not in wire
+        assert "reasoning_effort" not in wire
+    else:
+        assert wire["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["m", "gpt-4o"])
+async def test_operator_reasoning_options_take_precedence(capture, model):
+    provider = _provider(model, capture.base_url)
+    operator = {
+        "reasoning": {"effort": "low"},
+        "reasoning_effort": "low",
+        "thinking": {"type": "disabled"},
+    }
+    provider.litellm_params.extra_body = operator
+    response = await _post(
+        _make_app(provider),
+        "/v1/chat/completions",
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "high"},
+            "reasoning_effort": "high",
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+        },
+    )
+    assert response.status_code == 200, response.text
+    wire = json.loads(capture.bodies[-1])
+    assert {key: wire[key] for key in operator} == operator
+
+
+@pytest.mark.asyncio
+async def test_reasoning_preserves_control_values_but_scrubs_other_text(capture):
+    app = _make_app(_provider("m", capture.base_url))
+    app.state.pii_engine.detectors = [FakeDetector({"auto": "LOCATION", EMAIL: "EMAIL_ADDRESS"})]
+    response = await _post(
+        app,
+        "/v1/chat/completions",
+        {
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": {"summary": "auto", "effort": "provider-defined", "note": "auto"},
+            "thinking": {"type": "enabled", "extension": {"summary": EMAIL}},
+        },
+    )
+    assert response.status_code == 200, response.text
+    wire = json.loads(capture.bodies[-1])
+    assert wire["reasoning"] == {
+        "summary": "auto",
+        "effort": "provider-defined",
+        "note": "<LOCATION_1>",
+    }
+    assert wire["thinking"]["extension"]["summary"] == "<EMAIL_ADDRESS_1>"
+
+
+@pytest.mark.asyncio
 async def test_forward_params_adds_a_field_for_that_provider_only(capture):
     app = _make_app(
         _provider("local", capture.base_url, forward_params=["top_k"]),
