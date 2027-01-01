@@ -56,6 +56,7 @@ CHAT_PARAMS = frozenset(
         "presence_penalty",
         "prompt_cache_key",
         "prompt_cache_retention",
+        "reasoning",
         "reasoning_effort",
         "response_format",
         "safety_identifier",

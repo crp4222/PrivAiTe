@@ -27,13 +27,38 @@ logger = logging.getLogger("privaite.api.chat")
 
 router = APIRouter(prefix="/v1")
 
+_EFFORT_LEVELS = frozenset(
+    ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "auto", "default")
+)
+_REASONING_SUMMARIES = frozenset(("auto", "concise", "detailed", "none"))
+_THINKING_TYPES = frozenset(("adaptive", "enabled", "disabled"))
+
+
+async def _scrub_reasoning_option(field: str, value: Any, pii_engine: Any, mapping: Any) -> Any:
+    if field == "reasoning_effort" and isinstance(value, str) and value in _EFFORT_LEVELS:
+        return value
+    if not isinstance(value, dict):
+        return await pii_engine.process_request_value(value, mapping)
+    controls = (
+        {"type": _THINKING_TYPES, "display": frozenset(("summarized", "omitted"))}
+        if field == "thinking"
+        else {"effort": _EFFORT_LEVELS, "summary": _REASONING_SUMMARIES}
+    )
+    known = {
+        key: item
+        for key, item in value.items()
+        if key in controls and isinstance(item, str) and item in controls[key]
+    }
+    untrusted = {key: item for key, item in value.items() if key not in known}
+    return {**await pii_engine.process_request_value(untrusted, mapping), **known}
+
 
 async def _scrub_forwarded_fields(kwargs: dict, pii_engine: Any, mapping: Any) -> dict:
-    """Scrub the text-bearing auxiliary request fields that the kwargs
-    passthrough would otherwise forward verbatim: `prediction.content` (OpenAI
-    predicted outputs carry the client's current document) and
-    `web_search_options.user_location`. Request inputs only, nothing to restore."""
+    """Scrub chat options that can contain text. Request inputs only, nothing to restore."""
     out = dict(kwargs)
+    for field in ("reasoning", "reasoning_effort", "thinking"):
+        if out.get(field) is not None:
+            out[field] = await _scrub_reasoning_option(field, out[field], pii_engine, mapping)
     prediction = out.get("prediction")
     if isinstance(prediction, dict) and "content" in prediction:
         new_prediction = dict(prediction)

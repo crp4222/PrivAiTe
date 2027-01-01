@@ -4,10 +4,12 @@ import logging
 from typing import Any
 
 import litellm
+from pydantic import TypeAdapter, ValidationError
 
 from privaite.config.schema import ProviderConfig
 
 logger = logging.getLogger("privaite.providers.router")
+_DROP_PARAMS = TypeAdapter(bool)
 
 
 class ProviderRouter:
@@ -35,17 +37,42 @@ class ProviderRouter:
         return dict(self._model_map[alias])
 
     async def completion(self, model_alias: str, messages: list[dict], **kwargs: Any) -> Any:
-        params = self.resolve_model(model_alias)
-        model = params.pop("model")
-        return await litellm.acompletion(model=model, messages=messages, **params, **kwargs)
+        return await self._chat(model_alias, messages, False, kwargs)
 
     async def streaming_completion(
         self, model_alias: str, messages: list[dict], **kwargs: Any
     ) -> Any:
+        return await self._chat(model_alias, messages, True, kwargs)
+
+    async def _chat(
+        self, model_alias: str, messages: list[dict], stream: bool, kwargs: dict[str, Any]
+    ) -> Any:
         params = self.resolve_model(model_alias)
         model = params.pop("model")
+        if model.startswith("openai/") and params.get("api_base"):
+            extra_body = params.get("extra_body") or {}
+            for key in ("reasoning", "reasoning_effort", "thinking"):
+                if key in extra_body:
+                    kwargs.pop(key, None)
+            drop_params = params.get("drop_params", False)
+            try:
+                drop_params = _DROP_PARAMS.validate_python(
+                    drop_params.strip() if isinstance(drop_params, str) else drop_params
+                )
+            except ValidationError:
+                drop_params = False
+            fields = (
+                ("reasoning",)
+                if litellm.drop_params is True or drop_params
+                else ("reasoning", "thinking")
+            )
+            reasoning_options = {
+                key: kwargs.pop(key) for key in fields if kwargs.get(key) is not None
+            }
+            if reasoning_options:
+                params["extra_body"] = {**reasoning_options, **extra_body}
         return await litellm.acompletion(
-            model=model, messages=messages, stream=True, **params, **kwargs
+            model=model, messages=messages, stream=stream, **params, **kwargs
         )
 
     async def text_completion(
