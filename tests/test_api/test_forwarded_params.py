@@ -245,3 +245,25 @@ async def test_forward_params_adds_a_field_for_that_provider_only(capture):
     )
     _assert_refused(resp, "top_k")
     assert len(capture.bodies) == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"reasoning": {"effort": "provider-defined"}},
+        {"reasoning_effort": "provider-defined"},
+        {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+    ],
+)
+async def test_reasoning_options_reach_openai_compatible_provider(capture, options):
+    app = _make_app(_provider("m", capture.base_url))
+    resp = await _post(
+        app,
+        "/v1/chat/completions",
+        {"model": "m", "messages": [{"role": "user", "content": f"mail {EMAIL}"}], **options},
+    )
+    assert resp.status_code == 200
+    wire = json.loads(capture.bodies[-1])
+    assert {key: wire[key] for key in options} == options
+    assert wire["messages"][0]["content"] == "mail <EMAIL_ADDRESS_1>"

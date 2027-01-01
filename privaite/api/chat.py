@@ -29,11 +29,11 @@ router = APIRouter(prefix="/v1")
 
 
 async def _scrub_forwarded_fields(kwargs: dict, pii_engine: Any, mapping: Any) -> dict:
-    """Scrub the text-bearing auxiliary request fields that the kwargs
-    passthrough would otherwise forward verbatim: `prediction.content` (OpenAI
-    predicted outputs carry the client's current document) and
-    `web_search_options.user_location`. Request inputs only, nothing to restore."""
+    """Scrub chat options that can contain text. Request inputs only, nothing to restore."""
     out = dict(kwargs)
+    for field in ("reasoning", "reasoning_effort", "thinking"):
+        if out.get(field) is not None:
+            out[field] = await pii_engine.process_request_value(out[field], mapping)
     prediction = out.get("prediction")
     if isinstance(prediction, dict) and "content" in prediction:
         new_prediction = dict(prediction)

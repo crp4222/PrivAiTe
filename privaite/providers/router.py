@@ -35,17 +35,28 @@ class ProviderRouter:
         return dict(self._model_map[alias])
 
     async def completion(self, model_alias: str, messages: list[dict], **kwargs: Any) -> Any:
-        params = self.resolve_model(model_alias)
-        model = params.pop("model")
-        return await litellm.acompletion(model=model, messages=messages, **params, **kwargs)
+        return await self._chat(model_alias, messages, False, kwargs)
 
     async def streaming_completion(
         self, model_alias: str, messages: list[dict], **kwargs: Any
     ) -> Any:
+        return await self._chat(model_alias, messages, True, kwargs)
+
+    async def _chat(
+        self, model_alias: str, messages: list[dict], stream: bool, kwargs: dict[str, Any]
+    ) -> Any:
         params = self.resolve_model(model_alias)
         model = params.pop("model")
+        if model.startswith("openai/") and params.get("api_base"):
+            reasoning_options = {
+                key: kwargs.pop(key)
+                for key in ("reasoning", "reasoning_effort", "thinking")
+                if kwargs.get(key) is not None
+            }
+            if reasoning_options:
+                params["extra_body"] = {**(params.get("extra_body") or {}), **reasoning_options}
         return await litellm.acompletion(
-            model=model, messages=messages, stream=True, **params, **kwargs
+            model=model, messages=messages, stream=stream, **params, **kwargs
         )
 
     async def text_completion(
